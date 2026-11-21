@@ -112,18 +112,12 @@ void __psizam_table_set(void* ctx, uint32_t table_idx, uint32_t elem_idx, uint32
    auto& c = as_ctx(ctx);
    if (elem_idx >= c.get_table_size(table_idx))
       escape_or_throw<wasm_interpreter_exception>("table index out of range");
-   auto& entry = c.get_table_base(table_idx)[elem_idx];
-   entry.index = val;
-   entry.type = UINT32_MAX;
-   entry.code_ptr = nullptr;
+   c.get_table_base(table_idx)[elem_idx] = c.make_table_entry(table_idx, val);
 }
 
 uint32_t __psizam_table_grow(void* ctx, uint32_t table_idx, uint32_t delta, uint32_t init_val) {
    auto& c = as_ctx(ctx);
-   table_entry te;
-   te.type = UINT32_MAX;
-   te.index = init_val;
-   te.code_ptr = nullptr;
+   auto te = c.make_table_entry(table_idx, init_val);
    return c.table_grow(table_idx, delta, te);
 }
 
@@ -134,10 +128,7 @@ uint32_t __psizam_table_size(void* ctx, uint32_t table_idx) {
 void __psizam_table_fill(void* ctx, uint32_t table_idx, uint32_t i, uint32_t val, uint32_t n) {
    try {
       auto& c = as_ctx(ctx);
-      table_entry te;
-      te.type = UINT32_MAX;
-      te.index = val;
-      te.code_ptr = nullptr;
+      auto te = c.make_table_entry(table_idx, val);
       c.table_fill(table_idx, i, te, n);
    } catch (...) {
       escape_exception(std::current_exception());

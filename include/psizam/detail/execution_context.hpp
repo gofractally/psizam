@@ -452,6 +452,17 @@ namespace psizam::detail {
          return get_table_base(table_idx) + base;
       }
 
+      table_entry make_table_entry(uint32_t table_idx, uint32_t reference) {
+         auto& mod = resolve_module();
+         table_entry result{UINT32_MAX, reference, nullptr};
+         if (mod.tables[table_idx].element_type != types::funcref || reference == UINT32_MAX)
+            return result;
+         result.type = mod.get_function_type_index(reference);
+         if (reference < mod.native_function_ptrs.size())
+            result.code_ptr = mod.native_function_ptrs[reference];
+         return result;
+      }
+
       // table.grow: grows a table, returns previous size or -1 on failure
       uint32_t table_grow(uint32_t table_idx, uint32_t delta, table_entry init_val) {
          auto& mod = resolve_module();

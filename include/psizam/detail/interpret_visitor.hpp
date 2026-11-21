@@ -3104,9 +3104,7 @@ namespace psizam::detail {
          uint32_t table_idx = op.index;
          PSIZAM_ASSERT(idx < context.get_table_size(table_idx), wasm_interpreter_exception, "table index out of range");
          auto* base = context.get_table_base(table_idx);
-         base[idx].index = val;
-         base[idx].type = UINT32_MAX;  // externref entries don't have function types
-         base[idx].code_ptr = nullptr;
+         base[idx] = context.make_table_entry(table_idx, val);
          context.inc_pc();
       }
       [[gnu::always_inline]] inline void operator()(const ref_null_t& /*op*/) {
@@ -3125,10 +3123,7 @@ namespace psizam::detail {
       [[gnu::always_inline]] inline void operator()(const table_grow_t& op) {
          auto delta = context.pop_operand().to_ui32();
          auto init_val = context.pop_operand().to_ui32();
-         table_entry te;
-         te.type = UINT32_MAX;
-         te.index = init_val;
-         te.code_ptr = nullptr;
+         auto te = context.make_table_entry(op.index, init_val);
          uint32_t result = context.table_grow(op.index, delta, te);
          context.push_operand(i32_const_t{result});
          context.inc_pc();
@@ -3141,10 +3136,7 @@ namespace psizam::detail {
          auto n = context.pop_operand().to_ui32();
          auto val = context.pop_operand().to_ui32();
          auto i = context.pop_operand().to_ui32();
-         table_entry te;
-         te.type = UINT32_MAX;
-         te.index = val;
-         te.code_ptr = nullptr;
+         auto te = context.make_table_entry(op.index, val);
          context.table_fill(op.index, i, te, n);
          context.inc_pc();
       }
