@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <limits>
 #include <variant>
 #include <vector>
 
@@ -120,6 +121,17 @@ namespace psizam::detail {
          _enable_backtrace(enable_backtrace), _stack_limit_is_bytes(stack_limit_is_bytes),
          _compile_result(result) {
 
+         _mod.native_guest_abi = psizam::native_guest_abi::jit_callee_cleanup;
+         if (_compile_result) {
+            _compile_result->native_guest_abi = _mod.native_guest_abi;
+            _compile_result->body_stack_sizes.assign(_mod.code.size(), UINT64_MAX);
+            _compile_result->native_stack_frames_complete = false;
+         }
+         for (auto& fn : _mod.code) {
+            fn.native_stack_frame_bytes = UINT64_MAX;
+            fn.native_stack_frame_complete = false;
+         }
+
          // Scale veneer island capacity with function count
          uint32_t num_funcs = mod.get_functions_total();
          _veneer_island_slots = std::max(uint32_t(2048), num_funcs * 2);
@@ -150,19 +162,39 @@ namespace psizam::detail {
 
          // Emit host function stubs
          const uint32_t num_imported = mod.get_imported_functions_size();
-         // Base: ~140 bytes per stub + 16 bytes per param (for stack args + reg loads) + backtrace
+         // Initial estimate; emit32 uses maintained contiguous buffer growth
+         // before each write if the emitted import body needs more space.
          std::size_t host_functions_size = 0;
          for(uint32_t i = 0; i < num_imported; ++i) {
-            uint32_t nparams = mod.get_function_type(i).param_types.size();
-            host_functions_size += 200 + nparams * 16 + 8 * _enable_backtrace;
+            const auto& ft = mod.get_function_type(i);
+            native_param_bytes(ft); // reject unrepresentable native argument areas
+            const uint64_t budget = 200 + uint64_t(ft.param_types.size()) * 16 + 8 * _enable_backtrace;
+            PSIZAM_ASSERT(budget <= std::numeric_limits<std::size_t>::max() - host_functions_size,
+                          wasm_parse_exception, "native import code allocation overflow");
+            host_functions_size += static_cast<std::size_t>(budget);
+         }
+         if (_compile_result) {
+            _compile_result->import_thunk_offsets.resize(num_imported);
+            _compile_result->import_thunk_stack_sizes.resize(num_imported);
          }
          if (num_imported > 0) {
             _code_start = _allocator.alloc<unsigned char>(host_functions_size);
             _code_end = _code_start + host_functions_size;
             code = _code_start;
             for(uint32_t i = 0; i < num_imported; ++i) {
+               auto* start = code;
                start_function(code, i);
                emit_host_call(i);
+               if (_compile_result) {
+                  const auto offset = start - static_cast<unsigned char*>(_code_segment_base);
+                  const auto size = code - start;
+                  PSIZAM_ASSERT(offset >= 0 && uint64_t(offset) <= UINT32_MAX &&
+                                size > 0 && uint64_t(size) <= UINT32_MAX,
+                                wasm_parse_exception, "native import metadata offset overflow");
+                  _compile_result->import_thunk_offsets[i] = {uint32_t(offset), uint32_t(size)};
+                  _compile_result->import_thunk_stack_sizes[i] =
+                     32 + ((uint64_t(mod.get_function_type(i).param_types.size()) * 8 + 15) & ~uint64_t{15});
+               }
             }
             assert(code <= _code_end);
             _allocator.reclaim(code, _code_end - code);
@@ -351,6 +383,15 @@ namespace psizam::detail {
          emit32(0xD65F03C0);
       }
 
+      static uint32_t native_param_bytes(const func_type& ft) {
+         uint64_t bytes = 0;
+         for (uint8_t type : ft.param_types)
+            bytes += type == types::v128 ? 32 : 16;
+         PSIZAM_ASSERT(bytes <= INT32_MAX, wasm_parse_exception,
+                       "native parameter area too large");
+         return static_cast<uint32_t>(bytes);
+      }
+
       // ===================================================================
       // Prologue / Epilogue
       // ===================================================================
@@ -360,6 +401,7 @@ namespace psizam::detail {
 
       void emit_prologue(const func_type& /*ft*/, const std::vector<local_entry>& locals, uint32_t funcnum) {
          _tail_stack_adjustments.clear();
+         _current_code_index = funcnum;
          // Insert veneer island if enough code has been emitted
          maybe_insert_veneer_island();
 
@@ -523,6 +565,10 @@ namespace psizam::detail {
          emit32(0x91000000 | (FP << 5) | SP);
          // LDP X29, X30, [SP], #16
          emit32(0xA8C17BFD);
+         // The private guest ABI uses callee cleanup. This leaves the
+         // original caller's SP unchanged even when a tail target has a
+         // different parameter footprint.
+         emit_add_imm_sp(native_param_bytes(ft));
          // RET
          emit32(0xD65F03C0);
       }
@@ -825,54 +871,64 @@ namespace psizam::detail {
          emit_check_call_depth_end();
       }
 
-      // Tail calls: narrow TCO when callee is an internal function with a
-      // signature identical to the current function's and no params. Falls back
-      // to call+return for all other cases (imports, mismatched sigs, any
-      // params, stack-bytes-limit mode). Frame-reuse for the narrow case means
-      // deep return_call chains no longer blow the native stack.
-      void emit_tail_call(const func_type& ft, uint32_t funcnum) {
-         uint32_t imported_count = _mod.get_imported_functions_size();
-         bool is_import = funcnum < imported_count;
-         bool same_sig = _ft
-             && ft.param_types == _ft->param_types
-             && ft.return_types == _ft->return_types;
-         bool tco_ok = !is_import
-             && same_sig
-             && ft.param_types.empty()
-             && !_stack_limit_is_bytes;
-         if (!tco_ok) {
-            emit_tail_byte_adjust(false);
-            emit_call(ft, funcnum);
-            emit_tail_byte_adjust(true);
-            return;
-         }
+      // Replace the current activation while preserving its ordinary caller's
+      // completion SP. Arguments have already been staged on the operand stack.
+      // Only payload words are copied; 16-byte native slot padding is not read.
+      // X15, when used for an indirect target, survives this sequence.
+      void emit_tail_replace_frame(const func_type& ft) {
          invalidate_recent_ops();
-         // Restore caller's frame — matches emit_epilogue's teardown.
-         // MOV SP, X29
-         emit32(0x910003BF);
-         // LDP X29, X30, [SP], #16
-         emit32(0xA8C17BFD);
-         // B callee (patched via register_call). Callee runs its own prologue
-         // on the restored stack so deep chains don't grow the native stack.
+         emit_tail_byte_adjust(false);
+         const uint32_t incoming = native_param_bytes(*_ft);
+         const uint32_t outgoing = native_param_bytes(ft);
+         PSIZAM_ASSERT(incoming <= INT32_MAX - 16, wasm_parse_exception,
+                       "native tail parameter area too large");
+         emit32(0xA9400000 | (X14 << 10) | (FP << 5) | X13); // saved FP, LR
+         emit_add_signed_imm(X10, FP, static_cast<int32_t>(incoming + 16)); // S
+         if (outgoing) {
+            emit32(0x910003E9); // MOV X9, SP
+            emit_add_signed_imm(X9, X9, static_cast<int32_t>(outgoing)); // source end
+            emit_mov_imm32(X11, outgoing / 16);
+            auto* loop = code;
+            emit32(0xD1000000 | (16 << 10) | (X9 << 5) | X9);
+            emit32(0xD1000000 | (16 << 10) | (X10 << 5) | X10);
+            emit32(0xF9400000 | (X9 << 5) | X12);
+            emit32(0xF9000000 | (X10 << 5) | X12);
+            emit32(0x71000000 | (1 << 10) | (X11 << 5) | X11); // SUBS W11
+            auto* branch = code;
+            emit32(0x54000001); // B.NE loop
+            fix_branch(branch, loop);
+         }
+         emit32(0x91000000 | (X10 << 5) | SP); // SP = S - outgoing
+         emit32(0xAA0003E0 | (X13 << 16) | FP);
+         emit32(0xAA0003E0 | (X14 << 16) | X30);
+      }
+
+      void emit_tail_call(const func_type& ft, uint32_t funcnum) {
+         emit_validate_watermark();
+         emit_tail_replace_frame(ft);
+         // Target runs its full prologue, including local initialization and
+         // logical/gas admission. Imported targets use the same private ABI.
          void* branch = code;
          emit32(0x14000000);
          register_call(branch, funcnum);
       }
       void emit_tail_call_indirect(const func_type& ft, uint32_t functypeidx, uint32_t table_idx = 0) {
-         bool same_sig = _ft
-             && ft.param_types == _ft->param_types
-             && ft.return_types == _ft->return_types;
-         bool tco_ok = same_sig
-             && ft.param_types.empty()
-             && !_stack_limit_is_bytes
-             && table_idx == 0;
-         if (!tco_ok) {
-            emit_tail_byte_adjust(false);
-            emit_call_indirect(ft, functypeidx, table_idx);
-            emit_tail_byte_adjust(true);
+         emit_validate_watermark();
+         invalidate_recent_ops();
+         if (table_idx != 0) {
+            emit_pop_x(X3);
+            emit_save_context();
+            emit32(0xAA1303E0); // context
+            emit_mov_imm32(X1, functypeidx);
+            emit_mov_imm32(X2, table_idx);
+            emit_call_c_function(&__psizam_resolve_indirect);
+            emit_restore_context();
+            emit_cbz_to_handler64(X0, call_indirect_handler);
+            emit32(0xAA0003EF); // MOV X15, X0
+            emit_tail_replace_frame(ft);
+            emit32(0xD61F01E0); // BR X15
             return;
          }
-         invalidate_recent_ops();
          // Pop element index into X0.
          emit_pop_x(X0);
          // Bounds check.
@@ -898,12 +954,9 @@ namespace psizam::detail {
          emit32(0xB9400008 | (X0 << 5)); // LDR W8, [X0]
          emit_cmp_imm32(X8, functypeidx);
          emit_branch_to_handler(COND_NE, type_error_handler);
-         // Load function pointer into X8.
-         emit32(0xF9400408 | (X0 << 5)); // LDR X8, [X0, #8]
-         // Restore caller's frame, then branch without link.
-         emit32(0x910003BF); // MOV SP, X29
-         emit32(0xA8C17BFD); // LDP X29, X30, [SP], #16
-         emit32(0xD61F0100); // BR X8
+         emit32(0xF9400400 | (X0 << 5) | X15); // LDR X15, [X0, #8]
+         emit_tail_replace_frame(ft);
+         emit32(0xD61F01E0); // BR X15
       }
 
       // ===================================================================
@@ -1526,6 +1579,7 @@ namespace psizam::detail {
          }
 
          // ── 2. Call __psizam_eh_enter(ctx, catch_count, catch_data) ──
+         emit32(0xB9001275); // STR W21, [X19, #16]: snapshot the live logical budget
          emit32(0xAA1303E0); // MOV X0, X19 (context)
          emit_mov_imm32(X1, catch_count);
          emit32(0x910003E2); // MOV X2, SP (catch_data)
@@ -4245,9 +4299,21 @@ namespace psizam::detail {
       using fn_type = native_value(*)(void* context, void* memory);
 
       void finalize(function_body& body) {
+         PSIZAM_ASSERT(_local_count <= (UINT64_MAX - 16) / 16, wasm_parse_exception,
+                       "native fixed frame size overflow");
+         auto& published = _mod.code[_current_code_index];
+         if (!published.native_stack_frame_complete) ++_native_frame_count;
+         body.native_stack_frame_bytes = 16 + _local_count * 16;
+         body.native_stack_frame_complete = true;
+         published.native_stack_frame_bytes = body.native_stack_frame_bytes;
+         published.native_stack_frame_complete = true;
          body.jit_code_size = static_cast<uint32_t>(code - _code_start);
          _allocator.reclaim(code, _code_end - code);
          body.jit_code_offset = _code_start - (unsigned char*)_code_segment_base;
+         if (_compile_result) {
+            _compile_result->body_stack_sizes[_current_code_index] = body.native_stack_frame_bytes;
+            _compile_result->native_stack_frames_complete = _native_frame_count == _mod.code.size();
+         }
       }
 
       const void* get_addr() const {
@@ -4563,16 +4629,16 @@ namespace psizam::detail {
                emit32(0x910003FF | (static_cast<uint32_t>(imm) << 10));
             } else {
                emit_mov_imm64(X8, imm);
-               emit32(0x8B0803FF); // ADD SP, SP, X8
+               emit32(0x8B2863FF); // ADD SP, SP, X8, UXTX (SP needs extended form)
             }
          } else {
-            uint32_t neg = static_cast<uint32_t>(-imm);
+            uint32_t neg = static_cast<uint32_t>(-static_cast<int64_t>(imm));
             if (neg <= 4095) {
                // SUB SP, SP, #neg
                emit32(0xD10003FF | (neg << 10));
             } else {
                emit_mov_imm64(X8, neg);
-               emit32(0xCB0803FF); // SUB SP, SP, X8
+               emit32(0xCB2863FF); // SUB SP, SP, X8, UXTX
             }
          }
       }
@@ -4701,7 +4767,7 @@ namespace psizam::detail {
             emit32(0xF9400000 | ((offset / 8) << 10) | (rn << 5) | rt);
          } else {
             emit_mov_imm64(X8, offset);
-            emit32(0x8B080000 | (rn << 5) | X8); // ADD X8, Xn, X8
+            emit32(0x8B286000 | (rn << 5) | X8); // ADD X8, Xn, X8, UXTX (supports SP)
             emit32(0xF9400100 | rt); // LDR Xt, [X8]
          }
       }
@@ -4981,7 +5047,7 @@ namespace psizam::detail {
          // forward-indexed copy walks both arrays in lockstep.
          uint32_t buf_size = num_params > 0 ? ((num_params * 8 + 15) / 16) * 16 : 0;
          if (buf_size > 0) {
-            emit32(0xD1000000 | ((buf_size & 0xFFF) << 10) | (SP << 5) | SP);
+            emit_add_imm_sp(-static_cast<int32_t>(buf_size));
          }
 
          emit32(0x910003E1); // MOV X1, SP (buffer pointer)
@@ -5001,7 +5067,7 @@ namespace psizam::detail {
          emit32(0xD63F0100); // BLR X8
 
          if (buf_size > 0) {
-            emit32(0x91000000 | ((buf_size & 0xFFF) << 10) | (SP << 5) | SP);
+            emit_add_imm_sp(static_cast<int32_t>(buf_size));
          }
 
          emit32(0xA8C153F3); // LDP X19, X20, [SP], #16
@@ -5011,6 +5077,7 @@ namespace psizam::detail {
          }
 
          emit32(0xA8C17BFD); // LDP X29, X30, [SP], #16
+         emit_add_imm_sp(native_param_bytes(ft));
          emit32(0xD65F03C0); // RET
       }
 
@@ -5405,14 +5472,8 @@ namespace psizam::detail {
          // reaches across the BL instruction that precedes this.
          invalidate_recent_ops();
          if (ft.return_types.size() > 1) {
-            // Multi-value return: pop params, push N results from ctx->_multi_return
-            uint32_t total_size = 0;
-            for(uint32_t i = 0; i < ft.param_types.size(); ++i) {
-               total_size += (ft.param_types[i] == types::v128) ? 32 : 16;
-            }
-            if(total_size != 0) {
-               emit_add_imm_sp(total_size);
-            }
+            // The callee removed its parameters. Push N results from
+            // ctx->_multi_return onto the restored caller operand stack.
             // Push return values: result[0] first (deepest), result[N-1] last (top).
             // _multi_return layout: packed; scalar=8, v128=16 (low@off, high@off+8).
             uint32_t mr_accum = 0;
@@ -5433,35 +5494,15 @@ namespace psizam::detail {
             }
             return;
          }
-         uint32_t total_size = 0;
-         for(uint32_t i = 0; i < ft.param_types.size(); ++i) {
-            if(ft.param_types[i] == types::v128) {
-               total_size += 32; // v128 = two 16-byte slots
-            } else {
-               total_size += 16; // scalar = one 16-byte slot
-            }
-         }
          if (ft.return_count && ft.return_type == types::v128) {
-            if (total_size != 32) {
-               emit_add_imm_sp(total_size - 32);
-            }
-            // v128 result is in X0,X1 from epilogue; store as two 16-byte slots
-            emit32(0xF90003E0); // STR X0, [SP]       (low 64 bits)
-            emit32(0xF9000BE1); // STR X1, [SP, #16]  (high 64 bits)
-         } else {
-            if(total_size != 0) {
-               emit_add_imm_sp(total_size);
-            }
-            if (ft.return_count != 0) {
-               emit_push_x(X0);
-            }
+            emit_push_x(X1); // high (deeper)
+            emit_push_x(X0); // low
+         } else if (ft.return_count != 0) {
+            emit_push_x(X0);
          }
-         // Prevent peephole from undoing the push and leaving the SP
-         // adjustment orphaned. The ADD SP and push are a coupled pair
-         // that must not be partially unwound.
-         if (total_size != 0) {
-            invalidate_recent_ops();
-         }
+         // Return registers are produced by a call, not by a preceding
+         // local push; peephole state must not cross this boundary.
+         invalidate_recent_ops();
       }
 
       // ===================================================================
@@ -5919,6 +5960,8 @@ namespace psizam::detail {
       void* stack_overflow_handler = nullptr;
       void* memory_handler = nullptr;
       uint64_t _local_count = 0;
+      uint32_t _current_code_index = UINT32_MAX;
+      uint32_t _native_frame_count = 0;
 
       // Gas-metering patch handles (Phase 4 heavy-op accumulator). Each
       // points at the first MOVZ of the MOVZ+3×MOVK chain inside the

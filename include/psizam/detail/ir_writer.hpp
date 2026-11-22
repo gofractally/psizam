@@ -324,6 +324,7 @@ namespace psizam::detail {
          // Finalize the code segment (all functions already compiled in finalize()).
          if (_codegen) {
             _codegen->finalize_code();
+            publish_native_compile_metadata(*_codegen, 0);
 #if defined(PSIZAM_JIT_SIGNAL_DIAGNOSTICS) && !defined(PSIZAM_COMPILE_ONLY)
             // Build function range table for crash diagnostics
             {
@@ -440,19 +441,7 @@ namespace psizam::detail {
             _opt_scratch_alloc.use_default_memory();
 #endif
             _codegen.emplace(_allocator, _mod, _codegen_scratch, _enable_backtrace, _stack_limit_is_bytes);
-            // AOT code must match the FP policy recorded in its section.
-            // The parser also forwards a build-dependent default; it must not
-            // override an explicit compilation result's policy.
-            if (_compile_result) {
-               _codegen->set_fp_mode(_compile_result->softfloat
-                                     ? fp_mode::softfloat
-                                     : fp_mode::fast);
-            }
-            else if (_requested_fp) {
-               _codegen->set_fp_mode(*_requested_fp);
-            }
-            _codegen->set_mem_mode(_mem_mode);
-            _codegen->set_checked_kind(_checked_kind);
+            configure_codegen(*_codegen);
             _codegen->emit_entry_and_error_handlers();
          }
       }
@@ -3386,6 +3375,87 @@ namespace psizam::detail {
       uint32_t _num_functions = 0;
       ir_function* _func = nullptr;
       pzam_compile_result* _compile_result = nullptr;
+      // Apply the same immutable policy before serial or worker code emission,
+      // including entry handlers and import thunks. An explicit artifact policy
+      // takes precedence over the parser's build-dependent floating-point default.
+      void configure_codegen(codegen_t& generator) const {
+         if (_compile_result)
+            generator.set_fp_mode(_compile_result->softfloat ? fp_mode::softfloat : fp_mode::fast);
+         else if (_requested_fp)
+            generator.set_fp_mode(*_requested_fp);
+         generator.set_mem_mode(_mem_mode);
+         generator.set_checked_kind(_checked_kind);
+      }
+      // Runs only on the owning thread, after codegen or all worker joins.
+      // Result arrays are allocated in set_compile_result, not this destructor
+      // publication path. No shared-module writes occur in worker constructors.
+      void publish_native_compile_metadata(const codegen_t& generator, uint64_t code_offset) {
+         constexpr auto abi = [] {
+            if constexpr (requires { codegen_t::guest_call_abi; })
+               return codegen_t::guest_call_abi;
+            else
+               return psizam::native_guest_abi::legacy_caller_cleanup;
+         }();
+         _mod.native_guest_abi = abi;
+         if (!_compile_result) return;
+         auto& output = *_compile_result;
+         output.native_guest_abi = abi;
+         output.native_stack_frames_complete = false;
+         if (output.body_stack_sizes.size() != _mod.code.size()) {
+            output.error = "native body frame count mismatch";
+            return;
+         }
+         bool body_frames_complete = true;
+         for (size_t i = 0; i < _mod.code.size(); ++i) {
+            const auto& body = _mod.code[i];
+            if (!body.native_stack_frame_complete || body.native_stack_frame_bytes == UINT64_MAX)
+               body_frames_complete = false;
+            else
+               output.body_stack_sizes[i] = body.native_stack_frame_bytes;
+         }
+         if (abi != psizam::native_guest_abi::legacy_caller_cleanup && !body_frames_complete) {
+            output.error = "incomplete native body frame coverage";
+            return;
+         }
+         if (code_offset > UINT32_MAX) {
+            output.error = "native import code base overflow";
+            return;
+         }
+         if constexpr (requires { generator.get_import_thunk_offsets(); }) {
+            const auto& ranges = generator.get_import_thunk_offsets();
+            if (ranges.size() != output.import_thunk_offsets.size()) {
+               output.error = "native import target count mismatch";
+               return;
+            }
+            for (size_t i = 0; i < ranges.size(); ++i) {
+               const auto [offset, size] = ranges[i];
+               const uint64_t merged = code_offset + offset;
+               if (!size || merged > UINT32_MAX || merged + size > uint64_t{UINT32_MAX} + 1) {
+                  output.error = "native import target range overflow";
+                  return;
+               }
+               output.import_thunk_offsets[i] = {uint32_t(merged), size};
+            }
+         } else if (abi != psizam::native_guest_abi::legacy_caller_cleanup &&
+                    !output.import_thunk_offsets.empty()) {
+            output.error = "missing native import target metadata";
+            return;
+         }
+         if constexpr (requires { generator.get_import_thunk_stack_sizes(); }) {
+            const auto& bounds = generator.get_import_thunk_stack_sizes();
+            if (bounds.size() != output.import_thunk_stack_sizes.size()) {
+               output.error = "native import frame count mismatch";
+               return;
+            }
+            for (size_t i = 0; i < bounds.size(); ++i)
+               output.import_thunk_stack_sizes[i] = bounds[i];
+         } else if (abi != psizam::native_guest_abi::legacy_caller_cleanup &&
+                    !output.import_thunk_stack_sizes.empty()) {
+            output.error = "missing native import frame bounds";
+            return;
+         }
+         output.native_stack_frames_complete = body_frames_complete;
+      }
       mem_safety    _mem_mode     = mem_safety::guarded;
       checked_mode  _checked_kind = checked_mode::strict;
       bool _skip_codegen = false;           // Set by subclasses to bypass native codegen
@@ -3466,6 +3536,7 @@ namespace psizam::detail {
 #endif
                   ws.codegen.emplace(ws.code_alloc, _mod, ws.codegen_scratch,
                                    _enable_backtrace, _stack_limit_is_bytes);
+                  configure_codegen(*ws.codegen);
                   ws.codegen->emit_entry_and_error_handlers();
                   ws.code_base = ws.codegen->get_code_segment_base();
                }
@@ -3571,6 +3642,7 @@ namespace psizam::detail {
 
          // Post-merge: finalize the merged code buffer
          _allocator.end_code<true>(_merge_final_base);
+         publish_native_compile_metadata(*workers[0].codegen, workers[0].final_offset);
 
          // Collect PIC relocations from all workers
          if (_compile_result) {
@@ -3648,7 +3720,16 @@ namespace psizam::detail {
       void* _merge_final_base = nullptr;  // Shared between phases
 #endif
     public:
-      void set_compile_result(pzam_compile_result* r) { _compile_result = r; }
+      void set_compile_result(pzam_compile_result* r) {
+         _compile_result = r;
+         if (r) {
+            const auto count = _mod.get_imported_functions_size();
+            r->import_thunk_offsets.assign(count, {0, 0});
+            r->import_thunk_stack_sizes.assign(count, 0);
+            r->body_stack_sizes.assign(_mod.code.size(), UINT64_MAX);
+            r->native_stack_frames_complete = false;
+         }
+      }
 #if !defined(__wasi__)
       void set_parse_callback(parse_callback_t cb) { _parse_callback = std::move(cb); }
 #endif

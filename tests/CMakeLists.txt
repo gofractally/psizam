@@ -8,9 +8,22 @@ if(PSIZAM_ENABLE_FUZZ_TESTS)
 endif()
 
 enable_testing()
+
+add_executable(psizam_proper_tail_tests proper_tail_tests.cpp)
+target_link_libraries(psizam_proper_tail_tests PRIVATE psizam psizam-exec Catch2::Catch2)
+if(PSIZAM_ENABLE_LLVM)
+   target_link_libraries(psizam_proper_tail_tests PRIVATE psizam-llvm)
+endif()
+target_compile_definitions(psizam_proper_tail_tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS
+   PROPER_TAIL_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail.wasm"
+   PROPER_TAIL_LARGE_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail_large.wasm"
+   PROPER_TAIL_IMPORT_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail_import.wasm")
+add_test(NAME psizam_proper_tail_tests COMMAND psizam_proper_tail_tests)
+set_tests_properties(psizam_proper_tail_tests PROPERTIES TIMEOUT 60 LABELS "execution;resource;abi")
 # WABT removes opt-in switches when proposals become enabled by default.
 # Keep compiling the required fixtures; an unsupported opcode must still fail.
 find_program(PSIZAM_WAT2WASM wat2wasm REQUIRED)
+find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 execute_process(COMMAND "${PSIZAM_WAT2WASM}" --help
    OUTPUT_VARIABLE _wat2wasm_help RESULT_VARIABLE _wat2wasm_help_result)
 if(NOT _wat2wasm_help_result EQUAL 0)
@@ -22,6 +35,22 @@ foreach(_flag --enable-tail-call --enable-relaxed-simd)
       list(APPEND PSIZAM_WAT2WASM_FEATURE_FLAGS "${_flag}")
    endif()
 endforeach()
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/proper_tail.wasm"
+   COMMAND "${PSIZAM_WAT2WASM}" ${PSIZAM_WAT2WASM_FEATURE_FLAGS}
+      "${CMAKE_CURRENT_SOURCE_DIR}/proper_tail.wat" -o "${CMAKE_CURRENT_BINARY_DIR}/proper_tail.wasm"
+   DEPENDS proper_tail.wat VERBATIM)
+add_custom_target(psizam_proper_tail_fixture DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/proper_tail.wasm")
+add_dependencies(psizam_proper_tail_tests psizam_proper_tail_fixture)
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_large.wasm" "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_import.wasm"
+   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate_proper_tail_large.py"
+      "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_large.wat" "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_import.wat"
+   COMMAND "${PSIZAM_WAT2WASM}" ${PSIZAM_WAT2WASM_FEATURE_FLAGS}
+      "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_large.wat" -o "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_large.wasm"
+   COMMAND "${PSIZAM_WAT2WASM}" ${PSIZAM_WAT2WASM_FEATURE_FLAGS}
+      "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_import.wat" -o "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_import.wasm"
+   DEPENDS generate_proper_tail_large.py VERBATIM)
+add_custom_target(psizam_proper_tail_large_fixture DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_large.wasm" "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_import.wasm")
+add_dependencies(psizam_proper_tail_tests psizam_proper_tail_large_fixture)
 add_subdirectory(validation)
 
 add_executable(psizam_compile_reactor_test compile_reactor_test.cpp)
@@ -651,3 +680,87 @@ if(PSIZAM_ENABLE_LLVM)
    add_test(NAME execution.private-atomics COMMAND psizam_private_atomic_tests)
    set_tests_properties(execution.private-atomics PROPERTIES LABELS "execution;quick;resource" TIMEOUT 120)
 endif()
+
+# Proper guest ABI coverage shared by x86 and AArch64 JIT2 implementations.
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_returns.wasm"
+   COMMAND "${PSIZAM_WAT2WASM}" ${PSIZAM_WAT2WASM_FEATURE_FLAGS} --enable-exceptions
+      "${CMAKE_CURRENT_SOURCE_DIR}/proper_tail_returns.wat"
+      -o "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_returns.wasm"
+   DEPENDS proper_tail_returns.wat VERBATIM)
+add_executable(psizam_proper_tail_jit2_tests proper_tail_jit2_tests.cpp
+   "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_returns.wasm")
+target_link_libraries(psizam_proper_tail_jit2_tests PRIVATE psizam psizam-exec Catch2::Catch2)
+target_compile_definitions(psizam_proper_tail_jit2_tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS
+   PROPER_TAIL_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail.wasm"
+   PROPER_TAIL_LARGE_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail_large.wasm"
+   PROPER_TAIL_RETURNS_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail_returns.wasm")
+add_dependencies(psizam_proper_tail_jit2_tests psizam_proper_tail_fixture psizam_proper_tail_large_fixture)
+add_test(NAME psizam_proper_tail_jit2_tests COMMAND psizam_proper_tail_jit2_tests)
+set_tests_properties(psizam_proper_tail_jit2_tests PROPERTIES TIMEOUT 120 LABELS "execution;resource;abi")
+
+# Every ordinary C++ host continuation must retain a quota reservation even
+# when its guest caller used a proper tail call. Finite diagnostic, not timing.
+add_executable(psizam_host_tail_reentry_tests host_tail_reentry_tests.cpp)
+target_link_libraries(psizam_host_tail_reentry_tests PRIVATE psizam psizam-exec Catch2::Catch2)
+target_compile_definitions(psizam_host_tail_reentry_tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS
+   PROPER_TAIL_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail.wasm")
+add_dependencies(psizam_host_tail_reentry_tests psizam_proper_tail_fixture)
+add_test(NAME psizam_host_tail_reentry_tests COMMAND psizam_host_tail_reentry_tests)
+set_tests_properties(psizam_host_tail_reentry_tests PROPERTIES TIMEOUT 60 LABELS "execution;resource;abi")
+
+if(PSIZAM_ENABLE_LLVM)
+   # Correctness matrix reuses identical guest fixtures and state assertions.
+   add_executable(psizam_proper_tail_llvm_tests proper_tail_jit2_tests.cpp
+      "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_returns.wasm")
+   target_link_libraries(psizam_proper_tail_llvm_tests PRIVATE psizam psizam-exec psizam-llvm Catch2::Catch2)
+   target_compile_definitions(psizam_proper_tail_llvm_tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS
+      PSIZAM_TEST_LLVM_TAIL
+      PROPER_TAIL_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail.wasm"
+      PROPER_TAIL_LARGE_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail_large.wasm"
+      PROPER_TAIL_RETURNS_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail_returns.wasm")
+   add_dependencies(psizam_proper_tail_llvm_tests psizam_proper_tail_fixture psizam_proper_tail_large_fixture)
+   add_test(NAME psizam_proper_tail_llvm_tests COMMAND psizam_proper_tail_llvm_tests)
+   set_tests_properties(psizam_proper_tail_llvm_tests PROPERTIES TIMEOUT 180 LABELS "execution;resource;abi;llvm")
+
+   set(_tail_aot_batch "(module (import \"env\" \"sample\" (func))\n")
+   foreach(_tail_aot_index RANGE 0 1024)
+      string(APPEND _tail_aot_batch "(func return_call 0)\n")
+   endforeach()
+   string(APPEND _tail_aot_batch ")\n")
+   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_aot_batch.wat" "${_tail_aot_batch}")
+   foreach(_tail_aot_fixture proper_tail_import_only proper_tail_aot_batch)
+      if(_tail_aot_fixture STREQUAL "proper_tail_import_only")
+         set(_tail_aot_wat "${CMAKE_CURRENT_SOURCE_DIR}/${_tail_aot_fixture}.wat")
+      else()
+         set(_tail_aot_wat "${CMAKE_CURRENT_BINARY_DIR}/${_tail_aot_fixture}.wat")
+      endif()
+      add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${_tail_aot_fixture}.wasm"
+         COMMAND "${PSIZAM_WAT2WASM}" ${PSIZAM_WAT2WASM_FEATURE_FLAGS} "${_tail_aot_wat}"
+            -o "${CMAKE_CURRENT_BINARY_DIR}/${_tail_aot_fixture}.wasm"
+         DEPENDS "${_tail_aot_wat}" VERBATIM)
+   endforeach()
+   add_executable(psizam_proper_tail_aot_tests proper_tail_aot_tests.cpp
+      "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_import_only.wasm"
+      "${CMAKE_CURRENT_BINARY_DIR}/proper_tail_aot_batch.wasm")
+   target_link_libraries(psizam_proper_tail_aot_tests PRIVATE psizam psizam-exec psizam-llvm-aot Catch2::Catch2)
+   target_compile_definitions(psizam_proper_tail_aot_tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS
+      PROPER_TAIL_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail.wasm"
+      PROPER_TAIL_IMPORT_ONLY_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail_import_only.wasm"
+      PROPER_TAIL_AOT_BATCH_WASM="${CMAKE_CURRENT_BINARY_DIR}/proper_tail_aot_batch.wasm")
+   add_dependencies(psizam_proper_tail_aot_tests psizam_proper_tail_fixture)
+   add_test(NAME psizam_proper_tail_aot_tests COMMAND psizam_proper_tail_aot_tests)
+   set_tests_properties(psizam_proper_tail_aot_tests PROPERTIES TIMEOUT 180 LABELS "compiler;resource;abi;llvm")
+endif()
+
+# Lazy worker initialization must preserve serial compile policy.
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/jit-worker-policy.wasm"
+   COMMAND "${PSIZAM_WAT2WASM}" "${CMAKE_CURRENT_SOURCE_DIR}/jit-worker-policy.wat"
+      -o "${CMAKE_CURRENT_BINARY_DIR}/jit-worker-policy.wasm"
+   DEPENDS jit-worker-policy.wat VERBATIM)
+add_executable(psizam_jit_worker_policy_tests jit_worker_policy_tests.cpp
+   "${CMAKE_CURRENT_BINARY_DIR}/jit-worker-policy.wasm")
+target_link_libraries(psizam_jit_worker_policy_tests PRIVATE psizam psizam-exec Catch2::Catch2)
+target_compile_definitions(psizam_jit_worker_policy_tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS
+   JIT_WORKER_POLICY_WASM="${CMAKE_CURRENT_BINARY_DIR}/jit-worker-policy.wasm")
+add_test(NAME psizam_jit_worker_policy_tests COMMAND psizam_jit_worker_policy_tests)
+set_tests_properties(psizam_jit_worker_policy_tests PROPERTIES TIMEOUT 60 LABELS "execution;quick;policy")
