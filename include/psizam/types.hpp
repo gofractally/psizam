@@ -8,6 +8,7 @@
 #include <psizam/detail/guarded_ptr.hpp>
 #include <psizam/detail/opcodes.hpp>
 #include <psizam/detail/vector.hpp>
+#include <psizam/native_guest_abi.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -386,6 +387,7 @@ namespace psizam {
       // Private guest ABI targets, indexed by global function index. Public
       // entry wrappers remain in code[].jit_code_offset for LLVM execution.
       std::vector<const void*> native_function_ptrs;
+      psizam::native_guest_abi native_guest_abi = psizam::native_guest_abi::legacy_caller_cleanup;
 
       void finalize() {
          import_functions.resize(get_imported_functions_size());
