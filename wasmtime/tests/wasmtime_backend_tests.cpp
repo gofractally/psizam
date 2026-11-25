@@ -1325,8 +1325,14 @@ TEST_CASE("wasmtime: the text of a failure is the same with backtraces on and of
             if (std::string_view(name) == "load")
                CHECK(without.text.find("memory fault at wasm address 0x11170 in linear memory of "
                                        "size 0x10000") != std::string::npos);
-            if (std::string_view(name) == "forever" && metered)
+            // Not metered, the recursion runs out of native stack; metered,
+            // out of budget. Either way, and wherever the accounting is done,
+            // the text is the same.
+            if (std::string_view(name) == "forever")
+            {
                CHECK(without.text == "stack overflow");
+               CHECK(with.text == "stack overflow");
+            }
          }
 }
 

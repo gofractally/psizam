@@ -26,6 +26,11 @@ With `backtrace = true`:
 The text of a failure (`trap::what()`) never lists frames: it is byte for byte
 the same with backtraces on and off, so it is safe to put where nodes with
 different settings compare it. The frames are only in `failure_backtrace()`.
+Running out of native stack and running out of the stack budget are reported
+identically, as a stack overflow with the text `stack overflow`, under both
+`stack_accounting` settings; that is safe because the native stack is sized so
+that the budget always runs out first, and the test "the byte budget ends
+recursion before the native stack can" guards that margin.
 
 Frames come innermost first. Each `frame` has the function's index, its name
 from the module's name section exactly as written there (demangle it

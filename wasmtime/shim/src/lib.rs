@@ -1289,16 +1289,16 @@ pub unsafe extern "C" fn pzwt_call(
         Ok(()) => PZWT_OK,
         Err(e) => {
             cx.data_mut().failure_backtrace = frames_of(e.downcast_ref::<WasmBacktrace>());
-            // The injected overflow check marks the counter, then traps.
-            let overflowed = if cx.data().stack_in_compiler {
-                // The compiler's check traps as a stack overflow itself.
-                matches!(e.downcast_ref::<Trap>(), Some(Trap::StackOverflow))
-            } else {
-                matches!(e.downcast_ref::<Trap>(), Some(Trap::UnreachableCodeReached))
+            // The compiler's check traps as a stack overflow itself, and so
+            // does running out of native stack, wherever the accounting is
+            // done: both are reported as the one stack overflow. The injected
+            // overflow check marks the counter, then traps.
+            let overflowed = matches!(e.downcast_ref::<Trap>(), Some(Trap::StackOverflow))
+                || (!cx.data().stack_in_compiler
+                    && matches!(e.downcast_ref::<Trap>(), Some(Trap::UnreachableCodeReached))
                     && cx.data().stack.is_some_and(|stack| {
                         stack.get(&mut *cx).i32() == Some(stack_meter::OVERFLOW_SENTINEL as i32)
-                    })
-            };
+                    }));
             if overflowed {
                 set_error(error, PZWT_TRAP, PZWT_TRAP_STACK_OVERFLOW, "stack overflow".into());
                 PZWT_TRAP
