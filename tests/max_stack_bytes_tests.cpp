@@ -114,3 +114,63 @@ TEMPLATE_TEST_CASE( "Test max stack bytes", "[max_stack_bytes]", psizam::interpr
    bkend.initialize(nullptr, dynamic_options{24 + 24 * 3});
    CHECK(!bkend.call_with_return("env", "repeat.host", (uint32_t)5, (uint32_t)2));
 }
+
+namespace {
+
+// (func $plain (export "plain") (param i32)
+//   (if (local.get 0) (then
+//     (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)
+//     (call $plain (i32.sub (local.get 0) (i32.const 1)))
+//     (drop) (drop) (drop) (drop))))
+// (func $dead (export "dead") (param i32)
+//   (block (br 0) (br 0))
+//   ... the same body, calling $dead)
+wasm_code dead_code_stack_bytes_wasm_code = {
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x05, 0x01, 0x60, 0x01, 0x7f, 0x00,
+  0x03, 0x03, 0x02, 0x00, 0x00,
+  0x07, 0x10, 0x02, 0x05, 0x70, 0x6c, 0x61, 0x69, 0x6e, 0x00, 0x00,
+  0x04, 0x64, 0x65, 0x61, 0x64, 0x00, 0x01,
+  0x0a, 0x3e, 0x02,
+  0x1a, 0x00,
+  0x20, 0x00, 0x04, 0x40,
+  0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00,
+  0x20, 0x00, 0x41, 0x7f, 0x6a, 0x10, 0x00,
+  0x1a, 0x1a, 0x1a, 0x1a, 0x0b, 0x0b,
+  0x21, 0x00,
+  0x02, 0x40, 0x0c, 0x00, 0x0c, 0x00, 0x0b,
+  0x20, 0x00, 0x04, 0x40,
+  0x42, 0x00, 0x42, 0x00, 0x42, 0x00, 0x42, 0x00,
+  0x20, 0x00, 0x41, 0x7f, 0x6a, 0x10, 0x01,
+  0x1a, 0x1a, 0x1a, 0x1a, 0x0b, 0x0b
+};
+
+}
+
+// Code that cannot run must not change what the code after it costs. Two
+// instructions that end reachable code in one block (br 0; br 0) used to
+// stop the parser charging operands for the rest of the function: such a
+// function recursed until the native stack ran out, at a depth set by the
+// machine and not by max_stack_bytes.
+TEMPLATE_TEST_CASE( "Dead code does not change stack bytes", "[max_stack_bytes]", psizam::interpreter, psizam::jit) {
+   using rhf_t     = psizam::registered_host_functions<standalone_function_t>;
+   using backend_t = psizam::backend<rhf_t, TestType, dynamic_options>;
+
+   backend_t bkend(dead_code_stack_bytes_wasm_code, get_wasm_allocator(), dynamic_options{4096});
+   rhf_t::resolve(bkend.get_module());
+
+   auto first_refused = [&](const char* name) {
+      for (uint32_t n = 0; n < 1024; ++n) {
+         bkend.initialize(nullptr, dynamic_options{4096});
+         try { bkend.call("env", name, n); }
+         catch (const std::exception&) { return n; }
+      }
+      return uint32_t(1024);
+   };
+   const uint32_t plain = first_refused("plain");
+   const uint32_t dead  = first_refused("dead");
+   // 16 for the frame, 4 * 8 for the i64s and 8 for the call's argument
+   // while it is computed (local.get, i32.const): 56 bytes a call.
+   CHECK(plain == 4096 / 56);
+   CHECK(dead == plain);
+}

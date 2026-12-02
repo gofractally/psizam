@@ -1273,12 +1273,21 @@ namespace psizam::detail {
             push(expected);
          }
          void start_unreachable() {
+            // A scope has one unreachable_tag however many instructions end
+            // its reachable code (br 0; br 0), and pop_scope_multi undoes one
+            // push_unreachable for it. So only the first of them may count:
+            // a second push_unreachable was never undone, and from then on
+            // no operand of the function was charged to its stack bytes.
+            bool already_unreachable = false;
             while(!state.empty() && state.back() != scope_tag) {
                if (state.back() != unreachable_tag)
                   operand_depth -= Writer::get_depth_for_type(state.back());
+               else
+                  already_unreachable = true;
                state.pop_back();
             }
-            local_bytes_checker.push_unreachable();
+            if (!already_unreachable)
+               local_bytes_checker.push_unreachable();
             state.push_back(unreachable_tag);
          }
          void push_scope() {
