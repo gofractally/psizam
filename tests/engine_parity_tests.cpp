@@ -206,7 +206,22 @@ void expect_float_parity(const char* mode) {
       {"min-f64", 0xfff81234}, {"max-f64", 0x7ff40000}, {"min-f64", 0x80000000}, {"max-f64", 0},
       {"promote", 0x7fa00001}, {"promote", 0xffc12345}, {"promote", 0x3f800000},
       {"demote", 0x7ff40000}, {"demote", 0xfff81234}, {"demote", 0x3ff00000},
-      {"promote-low", 0xffa12345}, {"demote-zero", 0xfff40000}};
+      {"promote-low", 0xffa12345}, {"demote-zero", 0xfff40000},
+      // Vector add, sub, mul and div: a NaN in, or a NaN made, is the canonical one
+      {"add-f32", 0x7f812345}, {"add-f32-rhs", 0x7f812345}, {"add-f32", 0xffa12345},
+      {"add-f32-rhs", 0xffa12345}, {"add-f32", 0xffc00001}, {"add-f32-rhs", 0xffc00001},
+      {"add-f64", 0x7ff12345}, {"add-f64", 0xfff40000}, {"add-f64", 0xfff80001},
+      {"sub-f32", 0x7f812345}, {"sub-f32-rhs", 0x7f812345}, {"sub-f32", 0xffa12345},
+      {"sub-f32-rhs", 0xffa12345}, {"sub-f32", 0xffc00001}, {"sub-f32-rhs", 0xffc00001},
+      {"sub-f64", 0x7ff12345}, {"sub-f64", 0xfff40000}, {"sub-f64", 0xfff80001},
+      {"mul-f32", 0x7f812345}, {"mul-f32-rhs", 0x7f812345}, {"mul-f32", 0xffa12345},
+      {"mul-f32-rhs", 0xffa12345}, {"mul-f32", 0xffc00001}, {"mul-f32-rhs", 0xffc00001},
+      {"mul-f64", 0x7ff12345}, {"mul-f64", 0xfff40000}, {"mul-f64", 0xfff80001},
+      {"div-f32", 0x7f812345}, {"div-f32-rhs", 0x7f812345}, {"div-f32", 0xffa12345},
+      {"div-f32-rhs", 0xffa12345}, {"div-f32", 0xffc00001}, {"div-f32-rhs", 0xffc00001},
+      {"div-f64", 0x7ff12345}, {"div-f64", 0xfff40000}, {"div-f64", 0xfff80001},
+      {"made-f32", 0x7f800000}, {"made-f32", 0xff800000}, {"made-f64", 0x7ff00000},
+      {"made-f64", 0xfff00000}, {"sum-f32", 0x3f800000}};
    const std::vector<outcome> expected{
       value(fused ? 0x33800000 : 0), value(fused ? 0xb3800000 : 0),
       value(fused ? 0x3c900000 : 0), value(fused ? 0xbc900000 : 0),
@@ -215,7 +230,18 @@ void expect_float_parity(const char* mode) {
       value(0x7ff80000), value(0x7ff80000), value(0x80000000), value(0),
       value(0x7ff80000), value(0x7ff80000), value(0x3ff00000),
       value(0x7fc00000), value(0x7fc00000), value(0x3f800000),
-      value(0x7ff80000), value(0x7fc00000)};
+      value(0x7ff80000), value(0x7fc00000),
+      value(0x7fc00000), value(0x7fc00000), value(0x7fc00000), value(0x7fc00000),
+      value(0x7fc00000), value(0x7fc00000), value(0x7ff80000), value(0x7ff80000),
+      value(0x7ff80000), value(0x7fc00000), value(0x7fc00000), value(0x7fc00000),
+      value(0x7fc00000), value(0x7fc00000), value(0x7fc00000), value(0x7ff80000),
+      value(0x7ff80000), value(0x7ff80000), value(0x7fc00000), value(0x7fc00000),
+      value(0x7fc00000), value(0x7fc00000), value(0x7fc00000), value(0x7fc00000),
+      value(0x7ff80000), value(0x7ff80000), value(0x7ff80000), value(0x7fc00000),
+      value(0x7fc00000), value(0x7fc00000), value(0x7fc00000), value(0x7fc00000),
+      value(0x7fc00000), value(0x7ff80000), value(0x7ff80000), value(0x7ff80000),
+      value(0x7fc00000), value(0x7fc00000), value(0x7ff80000), value(0x7ff80000),
+      value(0x40200000)};
    auto check = [&](const std::vector<outcome>& actual, const char* engine) {
       REQUIRE(actual.size() == expected.size());
       for (size_t i = 0; i < actual.size(); ++i) {

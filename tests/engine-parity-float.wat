@@ -59,4 +59,70 @@
   (func (export "demote-zero") (param i32) (result i32)
     (i32x4.extract_lane 0 (f32x4.demote_f64x2_zero (i64x2.splat
       (i64.or (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32)) (i64.const 1))))))
+  ;; Vector add, sub, mul and div: a NaN operand, of any payload and sign,
+  ;; gives the positive canonical NaN, and so does a NaN the operator makes
+  ;; (inf - inf, 0 * inf, 0 / 0), which hardware gives the sign bit.
+  (func (export "add-f32") (param i32) (result i32)
+    (i32x4.extract_lane 0 (f32x4.add
+      (i32x4.splat (local.get 0)) (v128.const f32x4 1.5 1.5 1.5 1.5))))
+  (func (export "add-f32-rhs") (param i32) (result i32)
+    (i32x4.extract_lane 3 (f32x4.add
+      (v128.const f32x4 1.5 1.5 1.5 1.5) (i32x4.splat (local.get 0)))))
+  (func (export "add-f64") (param i32) (result i32)
+    (i32.wrap_i64 (i64.shr_u (i64x2.extract_lane 1 (f64x2.add
+      (i64x2.splat (i64.or (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32)) (i64.const 1)))
+      (v128.const f64x2 1.5 1.5))) (i64.const 32))))
+  (func (export "sub-f32") (param i32) (result i32)
+    (i32x4.extract_lane 0 (f32x4.sub
+      (i32x4.splat (local.get 0)) (v128.const f32x4 1.5 1.5 1.5 1.5))))
+  (func (export "sub-f32-rhs") (param i32) (result i32)
+    (i32x4.extract_lane 3 (f32x4.sub
+      (v128.const f32x4 1.5 1.5 1.5 1.5) (i32x4.splat (local.get 0)))))
+  (func (export "sub-f64") (param i32) (result i32)
+    (i32.wrap_i64 (i64.shr_u (i64x2.extract_lane 1 (f64x2.sub
+      (i64x2.splat (i64.or (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32)) (i64.const 1)))
+      (v128.const f64x2 1.5 1.5))) (i64.const 32))))
+  (func (export "mul-f32") (param i32) (result i32)
+    (i32x4.extract_lane 0 (f32x4.mul
+      (i32x4.splat (local.get 0)) (v128.const f32x4 1.5 1.5 1.5 1.5))))
+  (func (export "mul-f32-rhs") (param i32) (result i32)
+    (i32x4.extract_lane 3 (f32x4.mul
+      (v128.const f32x4 1.5 1.5 1.5 1.5) (i32x4.splat (local.get 0)))))
+  (func (export "mul-f64") (param i32) (result i32)
+    (i32.wrap_i64 (i64.shr_u (i64x2.extract_lane 1 (f64x2.mul
+      (i64x2.splat (i64.or (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32)) (i64.const 1)))
+      (v128.const f64x2 1.5 1.5))) (i64.const 32))))
+  (func (export "div-f32") (param i32) (result i32)
+    (i32x4.extract_lane 0 (f32x4.div
+      (i32x4.splat (local.get 0)) (v128.const f32x4 1.5 1.5 1.5 1.5))))
+  (func (export "div-f32-rhs") (param i32) (result i32)
+    (i32x4.extract_lane 3 (f32x4.div
+      (v128.const f32x4 1.5 1.5 1.5 1.5) (i32x4.splat (local.get 0)))))
+  (func (export "div-f64") (param i32) (result i32)
+    (i32.wrap_i64 (i64.shr_u (i64x2.extract_lane 1 (f64x2.div
+      (i64x2.splat (i64.or (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32)) (i64.const 1)))
+      (v128.const f64x2 1.5 1.5))) (i64.const 32))))
+  ;; x - x, x * 0 and (x * 0) / (x * 0) with x an infinity
+  (func (export "made-f32") (param i32) (result i32)
+    (local v128)
+    (local.set 1 (i32x4.splat (local.get 0)))
+    (i32.or
+      (i32x4.extract_lane 0 (f32x4.sub (local.get 1) (local.get 1)))
+      (i32.or
+        (i32x4.extract_lane 1 (f32x4.mul (local.get 1) (v128.const f32x4 0 0 0 0)))
+        (i32x4.extract_lane 2 (f32x4.div
+          (v128.const f32x4 0 0 0 0) (v128.const f32x4 0 0 0 0))))))
+  (func (export "made-f64") (param i32) (result i32)
+    (local v128)
+    (local.set 1 (i64x2.splat (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32))))
+    (i32.wrap_i64 (i64.shr_u (i64.or
+      (i64x2.extract_lane 0 (f64x2.sub (local.get 1) (local.get 1)))
+      (i64.or
+        (i64x2.extract_lane 1 (f64x2.mul (local.get 1) (v128.const f64x2 0 0)))
+        (i64x2.extract_lane 0 (f64x2.div (v128.const f64x2 0 0) (v128.const f64x2 0 0)))))
+      (i64.const 32))))
+  ;; Ordinary values are the ordinary results
+  (func (export "sum-f32") (param i32) (result i32)
+    (i32x4.extract_lane 0 (f32x4.add
+      (i32x4.splat (local.get 0)) (v128.const f32x4 1.5 1.5 1.5 1.5))))
 )

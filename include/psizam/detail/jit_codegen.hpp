@@ -5378,15 +5378,12 @@ namespace psizam::detail {
          // Integer mul
          case simd_sub::i16x8_mul: return try_binop(base::VPMULLW);
          case simd_sub::i32x4_mul: return try_binop(base::VPMULLD);
-         // Float add/sub/mul/div
-         case simd_sub::f32x4_add: return try_binop(base::VADDPS);
-         case simd_sub::f32x4_sub: return try_binop(base::VSUBPS);
-         case simd_sub::f32x4_mul: return try_binop(base::VMULPS);
-         case simd_sub::f32x4_div: return try_binop(base::VDIVPS);
-         case simd_sub::f64x2_add: return try_binop(base::VADDPD);
-         case simd_sub::f64x2_sub: return try_binop(base::VSUBPD);
-         case simd_sub::f64x2_mul: return try_binop(base::VMULPD);
-         case simd_sub::f64x2_div: return try_binop(base::VDIVPD);
+         // Float add/sub/mul/div are not here. VADDPS and its kin give a NaN
+         // the payload of an operand, and a NaN they make the sign bit
+         // (inf - inf is 0xffc00000), where every other engine gives the
+         // positive canonical NaN: a contract could store the difference.
+         // Like every other vector float operator they are left to the
+         // softfloat helpers below, which is what set_fp_mode() documents.
 
          // ── Logical ──
          case simd_sub::v128_and: return try_binop(base::VPAND);
