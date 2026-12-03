@@ -25,6 +25,14 @@ target_compile_definitions(psizam_wasmtime_backend_tests PRIVATE CATCH_CONFIG_NO
 add_test(NAME execution.wasmtime-backend COMMAND psizam_wasmtime_backend_tests)
 set_tests_properties(execution.wasmtime-backend PROPERTIES LABELS "execution;quick;wasmtime" TIMEOUT 300)
 
+# A handled signal sent to the process must not reach the engine's own
+# threads (gofractally/psizam#9). A program of its own: the outcome depends on
+# the signal mask of every thread in the process.
+add_executable(psizam_wasmtime_signal_delivery_test signal_delivery_test.cpp)
+target_link_libraries(psizam_wasmtime_signal_delivery_test PRIVATE psizam psizam-exec psizam-wasmtime)
+add_test(NAME execution.wasmtime-signal-delivery COMMAND psizam_wasmtime_signal_delivery_test)
+set_tests_properties(execution.wasmtime-signal-delivery PROPERTIES LABELS "execution;quick;wasmtime" TIMEOUT 60)
+
 # Runs module files on psizam's JIT2 and on wasmtime and compares every call.
 # Not a registered test: it needs a corpus (for example from `wasm-tools smith`).
 # With --admission-only it executes nothing and reports modules psizam admits and

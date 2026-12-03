@@ -220,6 +220,35 @@ pub struct PzwtEngine {
     native_stack: usize,
 }
 
+/// Runs `f` with every signal blocked on this thread, so that a thread `f`
+/// starts never receives one: a thread starts with its creator's mask.
+///
+/// The first engine of a process starts wasmtime's trap-handling thread,
+/// which on macOS waits on a Mach port. A signal that has a handler and is
+/// sent to the process may be given to any thread that does not block it;
+/// given to that thread it interrupts the wait, and the next trap kills the
+/// process (gofractally/psizam#9). Trap handling itself is as it was.
+///
+/// Only threads wasmtime creates during `Engine::new` inherit the mask.
+/// The threads that run wasm are the embedder's and keep their own: on
+/// Linux a trap is a signal on the executing thread and must stay
+/// deliverable there. If a wasmtime upgrade makes that thread later (at the
+/// first instantiation or the first trap), this no longer covers it;
+/// wasmtime/tests/signal_delivery_test.cpp is what says so, on macOS.
+fn with_signals_blocked<R>(f: impl FnOnce() -> R) -> R {
+    // SAFETY: both sets are written before they are read, and the mask this
+    // thread had is put back.
+    unsafe {
+        let mut all: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut all);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
+        let result = f();
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+        result
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pzwt_engine_new(
     config: *const PzwtConfig,
@@ -338,7 +367,7 @@ pub unsafe extern "C" fn pzwt_engine_new(
         c.max_wasm_stack(config.max_wasm_stack as usize);
     }
 
-    match Engine::new(&c) {
+    match with_signals_blocked(|| Engine::new(&c)) {
         Ok(engine) => Box::into_raw(Box::new(PzwtEngine {
             engine,
             epoch_interruption: config.epoch_interruption != 0,
