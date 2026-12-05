@@ -13,7 +13,7 @@ crate-type = ["staticlib"]
 # address lowering and compact allocation belong to the canonical fork;
 # the revision also participates in the compiled-artifact identity.
 [dependencies]
-wasmtime = { git = "https://github.com/gofractally/wasmtime", rev = "64fad474807ed464ec5754d1a521ea884008cfaa", version = "=51.0.0", default-features = false, features = [
+wasmtime = { git = "https://github.com/gofractally/wasmtime", rev = "247586ca11665d00f79027e317dcf1914e2de5cf", version = "=51.0.0", default-features = false, features = [
     "runtime",
     "cranelift",
     "std",
