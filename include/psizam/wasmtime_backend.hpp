@@ -15,6 +15,7 @@
 // logical byte counter. Admission (psizam's validator and limits) is the
 // embedder's job and happens before a module reaches this engine.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
