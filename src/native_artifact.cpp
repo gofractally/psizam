@@ -48,9 +48,9 @@ namespace psizam {
       return pzam_save(file);
    }
 
-   module load_native_aot(std::span<const char> artifact, native_aot_metadata* metadata,
-                          const std::array<uint8_t, 32>& expected_identity,
-                          std::span<const uint8_t> expected_wasm) {
+   psizam::module load_native_aot(std::span<const char> artifact, native_aot_metadata* metadata,
+                                  const std::array<uint8_t, 32>& expected_identity,
+                                  std::span<const uint8_t> expected_wasm) {
       auto file = pzam_load(artifact);
       if (file.code_sections.size() != 1 ||
           detail::derive_reverse_host_args(file.code_sections.front().opt_tier))
@@ -77,7 +77,7 @@ namespace psizam {
          jit_allocator::instance().free(p);
       });
       loaded.mod.jit_engine = std::move(owner);
-      module result = std::move(loaded.mod);
+      psizam::module result = std::move(loaded.mod);
       loaded.mod.allocator = growable_allocator{};
       return result;
    }

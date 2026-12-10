@@ -38,8 +38,8 @@ namespace psizam {
    /// Load an artifact produced locally by save_native_aot. This is executable
    /// native code, not a sandboxed input format: never load untrusted artifacts.
    /// The returned module owns its RX mapping through module::jit_engine.
-   module load_native_aot(std::span<const char> artifact,
-                          native_aot_metadata* metadata = nullptr,
-                          const std::array<uint8_t, 32>& expected_identity = {},
-                          std::span<const uint8_t> expected_wasm = {});
+   psizam::module load_native_aot(std::span<const char> artifact,
+                                  native_aot_metadata* metadata = nullptr,
+                                  const std::array<uint8_t, 32>& expected_identity = {},
+                                  std::span<const uint8_t> expected_wasm = {});
 }

@@ -63,7 +63,7 @@ std::vector<outcome> native(const char* path, const queries& calls) {
 #ifdef PSIZAM_ENABLE_LLVM_BACKEND
 std::vector<char> saved(const char* path) {
    auto wasm = read_wasm(path);
-   module mod;
+   psizam::module mod;
    mod.allocator.use_default_memory();
    detail::pzam_compile_result result;
 #if defined(__aarch64__)

@@ -629,7 +629,8 @@ class runtime {
    // embedder's own admission rules must already have passed.
    // With a `cancel`, the compilation throws compile_cancelled soon after
    // another thread sets it.
-   module compile(std::span<const uint8_t> wasm, const compile_cancel* cancel = nullptr) const
+   wasmtime::module compile(std::span<const uint8_t> wasm,
+                            const compile_cancel*    cancel = nullptr) const
    {
       abi::PzwtError e{};
       auto*          p = abi::pzwt_module_new(engine_.get(), wasm.data(), wasm.size(),
@@ -638,7 +639,7 @@ class runtime {
          detail::raise(e);
       return module(p);
    }
-   module compile(std::string_view wat, const compile_cancel* cancel = nullptr) const
+   wasmtime::module compile(std::string_view wat, const compile_cancel* cancel = nullptr) const
    {
       return compile(std::span(reinterpret_cast<const uint8_t*>(wat.data()), wat.size()), cancel);
    }
@@ -648,9 +649,9 @@ class runtime {
    // validator computes them (see wasmtime_admission.hpp). Instances of the
    // result overflow at exactly the point psizam's engines do, whatever the
    // native frame sizes are; set the budget with instance::set_stack_remaining.
-   module compile_metered(std::span<const uint8_t> wasm,
-                          std::span<const uint32_t> costs,
-                          const compile_cancel*     cancel = nullptr) const
+   wasmtime::module compile_metered(std::span<const uint8_t>  wasm,
+                                    std::span<const uint32_t> costs,
+                                    const compile_cancel*     cancel = nullptr) const
    {
       abi::PzwtError e{};
       auto* p = abi::pzwt_module_new_metered(engine_.get(), wasm.data(), wasm.size(), costs.data(),
@@ -661,7 +662,7 @@ class runtime {
    }
 
    // Trusts the bytes: wasmtime does not validate machine code it loads.
-   module load(std::span<const uint8_t> artifact) const
+   wasmtime::module load(std::span<const uint8_t> artifact) const
    {
       abi::PzwtError e{};
       auto* p = abi::pzwt_module_deserialize(engine_.get(), artifact.data(), artifact.size(), &e);

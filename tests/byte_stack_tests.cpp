@@ -115,7 +115,7 @@ std::vector<outcome> native(uint32_t budget, const char* path = BYTE_STACK_WASM,
 #ifdef PSIZAM_ENABLE_LLVM_BACKEND
 std::vector<char> saved(uint32_t threads) {
    auto wasm = read_wasm(BYTE_STACK_WASM);
-   module mod;
+   psizam::module mod;
    mod.allocator.use_default_memory();
    detail::pzam_compile_result result;
 #if defined(__aarch64__)

@@ -433,7 +433,7 @@ namespace psizam::detail {
                // Reject malformed memory16 code on this thread before it can
                // throw across a worker/destructor boundary and abort the host.
                // null_writer never dispatches workers, even with these options.
-               module validated;
+               psizam::module validated;
                validated.allocator.use_default_memory();
                null_debug_info validation_debug;
                binary_parser<null_writer, Options, null_debug_info> validator(
