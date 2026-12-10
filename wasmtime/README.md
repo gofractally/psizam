@@ -27,6 +27,40 @@ waiting. The compilation then throws `compile_cancelled`:
 Not covered: assembling text into a binary, validation, and the three large
 sorts inside the register allocator are not interrupted.
 
+## Fuel
+
+With `engine_options::fuel = true` the compiled code counts what it executes
+and an instance stops when what it was given is used up.
+
+- **What is counted.** wasmtime's fuel: one for each wasm instruction but
+  `nop`, `drop`, `block` and `loop`; a bulk memory instruction also one for
+  each byte. The count is of the module's instructions alone: the same on
+  every machine and in every build of this engine with the same wasmtime.
+- **Giving and reading.** `instance::set_fuel(n)` says what the instance may
+  use from here on; `instance::fuel()` is what it has left. An instance begins
+  with all there is. Like the stack budget, fuel is the instance's and is not
+  reset between calls.
+- **Running out.** The call throws `trap` with `trap_kind::out_of_fuel`, the
+  instance has none left, and it is usable again once it is given some.
+- **Where the engine looks.** At the head of a loop and at the entry of a
+  function, not at each instruction. So a call that is given a few less than
+  it uses still ends, with none left; given less than that, it stops. The
+  tests hold both sides of that edge to the numbers of the Rust node's gas
+  vectors (gofractally/psibase, `rust/node/psizam/tests/engine-data/gas-vectors.txt`),
+  so the two embedders stop the same calls.
+- **Host functions.** A host function is not counted. One that should cost
+  something calls `instance::charge_fuel(amount)`, which takes the amount from
+  what its caller has left and says whether there was enough. If there was
+  not, the instance has none left; a host function that returns anyway goes
+  back to wasm that stops only where it next looks, so one that must stop the
+  call throws.
+- **Artifacts.** The code of a counting engine is other code. A
+  `module::serialize` artifact loads only into a runtime with the same `fuel`:
+  make it part of any cache key.
+- **Off** (the default) nothing is counted: `fuel()` has no value, `set_fuel`
+  does nothing, `charge_fuel` takes nothing and answers true, and the compiled
+  code and its artifacts are those of an engine without this option.
+
 ## Debugging aids
 
 Three `engine_options` fields help with debugging guest code. All are off by

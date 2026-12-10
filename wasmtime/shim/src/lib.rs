@@ -72,6 +72,14 @@ pub struct PzwtConfig {
     /// and its compiled code is registered with gdb/lldb through the GDB JIT
     /// interface (`__jit_debug_descriptor`).
     pub debug_info: u8,
+    /// If nonzero, the compiled code counts what it executes (wasmtime's
+    /// fuel: one for each wasm instruction but `nop`, `drop`, `block` and
+    /// `loop`) and a store traps (`PZWT_TRAP_OUT_OF_FUEL`) when what it was
+    /// given is used up. A store begins with all there is
+    /// (`pzwt_context_set_fuel` says how much). If zero nothing is counted:
+    /// the code, the artifacts and the cost are those of an engine that
+    /// never heard of fuel.
+    pub fuel: u8,
 }
 
 pub const PZWT_OK: i32 = 0;
@@ -98,6 +106,8 @@ pub const PZWT_TRAP_UNREACHABLE: i32 = 9;
 pub const PZWT_TRAP_INTERRUPT: i32 = 10;
 pub const PZWT_TRAP_HEAP_MISALIGNED: i32 = 11;
 pub const PZWT_TRAP_ATOMIC_WAIT_NON_SHARED: i32 = 12;
+/// The store used up its fuel (`PzwtConfig::fuel`).
+pub const PZWT_TRAP_OUT_OF_FUEL: i32 = 13;
 
 #[repr(C)]
 pub struct PzwtError {
@@ -131,6 +141,7 @@ fn trap_code(trap: &Trap) -> i32 {
         Trap::Interrupt => PZWT_TRAP_INTERRUPT,
         Trap::HeapMisaligned => PZWT_TRAP_HEAP_MISALIGNED,
         Trap::AtomicWaitNonSharedMemory => PZWT_TRAP_ATOMIC_WAIT_NON_SHARED,
+        Trap::OutOfFuel => PZWT_TRAP_OUT_OF_FUEL,
         _ => PZWT_TRAP_OTHER,
     }
 }
@@ -179,7 +190,7 @@ fn report(out: *mut PzwtError, error: &Error) -> i32 {
 /// Bump when what the shim attaches to a module before compiling it changes.
 const REWRITE_REVISION: u32 = 2;
 /// The C ABI and memory16-v1 runtime contract are part of artifact identity.
-const SHIM_ABI_REVISION: u32 = 8;
+const SHIM_ABI_REVISION: u32 = 9;
 const MEMORY16_PROFILE_REVISION: u32 = 1;
 
 /// Identifies what this build compiles a module into: the wasmtime version,
@@ -218,6 +229,7 @@ pub struct PzwtEngine {
     engine: Engine,
     epoch_interruption: bool,
     native_stack: usize,
+    fuel: bool,
 }
 
 /// Runs `f` with every signal blocked on this thread, so that a thread `f`
@@ -360,6 +372,8 @@ pub unsafe extern "C" fn pzwt_engine_new(
     c.psizam_stack_meter(true);
     c.psizam_unfused_madd(config.float_profile == PZWT_FLOAT_STRICT);
     c.epoch_interruption(config.epoch_interruption != 0);
+    // (false is wasmtime's default: stated, as everything here is)
+    c.consume_fuel(config.fuel != 0);
     if config.max_wasm_stack != 0 {
         // wasmtime requires its async stack size, which this engine never
         // uses, to be at least the wasm stack limit.
@@ -372,6 +386,7 @@ pub unsafe extern "C" fn pzwt_engine_new(
             engine,
             epoch_interruption: config.epoch_interruption != 0,
             native_stack: config.native_stack as usize,
+            fuel: config.fuel != 0,
         })),
         Err(e) => {
             report(error, &e);
@@ -752,6 +767,10 @@ pub unsafe extern "C" fn pzwt_store_new(
     };
     let mut store = Box::new(Store::new(&engine.engine, data));
     store.limiter(|d| &mut d.limits);
+    if engine.fuel {
+        // Until the host says how much (pzwt_context_set_fuel)
+        let _ = store.set_fuel(u64::MAX);
+    }
     if engine.epoch_interruption {
         // How a store is interrupted (pzwt_interrupter_fire): its flag is
         // raised, then the engine's epoch is incremented once. Every tick of
@@ -836,6 +855,32 @@ pub unsafe extern "C" fn pzwt_interrupter_delete(interrupter: *mut PzwtInterrupt
 #[no_mangle]
 pub unsafe extern "C" fn pzwt_context_host(context: *mut PzwtContext) -> *mut c_void {
     (*context).0.data().host
+}
+
+// ── fuel ────────────────────────────────────────────────────────────────────
+
+/// The fuel the store has left, written to `fuel`: during a host function,
+/// what remained when wasm called it; otherwise what the last call left of
+/// the value last set. Returns zero, and writes nothing, on an engine that
+/// counts none (`PzwtConfig::fuel`).
+#[no_mangle]
+pub unsafe extern "C" fn pzwt_context_fuel(context: *mut PzwtContext, fuel: *mut u64) -> u8 {
+    match (*context).0.get_fuel() {
+        Ok(left) => {
+            *fuel = left;
+            1
+        }
+        Err(_) => 0,
+    }
+}
+
+/// What the store may use from here on. Called from a host function it is
+/// what the wasm that called it goes on with, so a host function charges for
+/// itself by setting less than `pzwt_context_fuel` gave. Returns zero, and
+/// does nothing, on an engine that counts no fuel.
+#[no_mangle]
+pub unsafe extern "C" fn pzwt_context_set_fuel(context: *mut PzwtContext, fuel: u64) -> u8 {
+    u8::from((*context).0.set_fuel(fuel).is_ok())
 }
 
 #[no_mangle]

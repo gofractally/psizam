@@ -58,6 +58,7 @@ namespace abi {
       uint8_t  backtrace;
       uint8_t  backtrace_details;
       uint8_t  debug_info;
+      uint8_t  fuel;
    };
    struct PzwtError {
       int32_t status;
@@ -133,6 +134,8 @@ namespace abi {
    void        pzwt_context_memory_storage(PzwtContext*, uint8_t** base, size_t* len);
    void        pzwt_context_set_stack(PzwtContext*, uint32_t bytes);
    uint32_t    pzwt_context_stack(PzwtContext*);
+   uint8_t     pzwt_context_fuel(PzwtContext*, uint64_t* fuel);
+   uint8_t     pzwt_context_set_fuel(PzwtContext*, uint64_t fuel);
    void        pzwt_context_backtrace(PzwtContext*, PzwtFrameSink, void*);
    void        pzwt_context_failure_backtrace(PzwtContext*, PzwtFrameSink, void*);
    PzwtLinker* pzwt_linker_new(const PzwtEngine*, const PzwtImport*, size_t, PzwtError*);
@@ -170,6 +173,8 @@ enum class trap_kind : int32_t {
    interrupt                 = 10,
    heap_misaligned           = 11,
    atomic_wait_non_shared    = 12,
+   // The instance used up its fuel (engine_options::fuel).
+   out_of_fuel               = 13,
 };
 
 // No instance could be created, and no wasm ran: the module does not link, or
@@ -277,6 +282,20 @@ struct engine_options {
    // wasm functions and their source lines. Compilation is slower and the
    // registered image is a second copy of the module's code.
    bool debug_info = false;
+   // The compiled code counts what it executes (wasmtime's fuel: one for each
+   // wasm instruction but nop, drop, block and loop), and an instance traps
+   // with trap_kind::out_of_fuel when what it was given is used up
+   // (instance::set_fuel; an instance begins with all there is). It looks at
+   // what is left at the head of a loop and at the entry of a function, so a
+   // call can end having used a little more than it was given, and then has
+   // none left. The count is of the module's instructions alone, the same on
+   // every machine: a host function costs what it takes itself
+   // (instance::charge_fuel).
+   // A property of the engine, like the debugging aids above: the code of a
+   // module is other code, and a module::serialize artifact only loads into a
+   // runtime that counts as the one that compiled it did. Off, nothing is
+   // counted and nothing is other than in an engine without this option.
+   bool fuel = false;
 };
 
 // One wasm frame of a backtrace.
@@ -602,7 +621,7 @@ class runtime {
                              options.native_stack, options.epoch_interruption, options.memory16,
                              options.pool_instances, options.pool_table_elements,
                              options.backtrace_max_frames, options.backtrace,
-                             options.backtrace_details, options.debug_info};
+                             options.backtrace_details, options.debug_info, options.fuel};
       abi::PzwtError  e{};
       auto*           p = abi::pzwt_engine_new(&config, &e);
       if (!p)
@@ -865,6 +884,36 @@ class instance {
    // stack_remaining returns UINT32_MAX.
    void     set_stack_remaining(uint32_t bytes) { abi::pzwt_context_set_stack(state_->active, bytes); }
    uint32_t stack_remaining() { return abi::pzwt_context_stack(state_->active); }
+
+   // The fuel the instance has left: inside a host function it called, what
+   // remained when it made the call; otherwise what the last call left of the
+   // value last set. Nothing in a runtime made without engine_options::fuel.
+   // Like the stack budget it is not reset between calls.
+   std::optional<uint64_t> fuel()
+   {
+      uint64_t left = 0;
+      if (!abi::pzwt_context_fuel(state_->active, &left))
+         return std::nullopt;
+      return left;
+   }
+   // What the instance may use from here on. Does nothing in a runtime that
+   // counts no fuel.
+   void set_fuel(uint64_t fuel) { abi::pzwt_context_set_fuel(state_->active, fuel); }
+   // For a host function this instance called: takes `amount` from what the
+   // instance has left. False if it has less; it then has none. What that
+   // means is the host function's to say: one that returns goes back to wasm
+   // that stops at the next place it looks at its fuel (the head of a loop,
+   // the entry of a function), which may be never; one that must stop the
+   // instance throws. In a runtime that counts no fuel nothing is taken and
+   // the answer is true.
+   bool charge_fuel(uint64_t amount)
+   {
+      uint64_t left = 0;
+      if (!abi::pzwt_context_fuel(state_->active, &left))
+         return true;
+      abi::pzwt_context_set_fuel(state_->active, left >= amount ? left - amount : 0);
+      return left >= amount;
+   }
 
    // The wasm frames of this instance now on the calling thread's stack,
    // innermost first, at most engine_options::backtrace_max_frames. For use

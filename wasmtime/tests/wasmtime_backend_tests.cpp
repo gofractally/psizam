@@ -1480,3 +1480,255 @@ TEST_CASE("wasmtime: a compilation can be abandoned from another thread")
       CHECK(rt.compile(big).serialize() == whole);
    }
 }
+
+// ── fuel ────────────────────────────────────────────────────────────────────
+
+namespace {
+
+struct fuel_host {
+   wt::instance<fuel_host>* self = nullptr;
+   // Takes what it is told from the caller's fuel; says whether there was enough.
+   uint32_t charge(uint64_t amount) { return self->charge_fuel(amount); }
+   // The same, and the call fails if there was not enough.
+   void must_charge(uint64_t amount)
+   {
+      if (!self->charge_fuel(amount))
+         throw std::runtime_error("out of fuel in a host function");
+   }
+   // What the caller had left when it made this call; all ones without fuel.
+   uint64_t left() { return self->fuel().value_or(~uint64_t(0)); }
+   uint32_t reenter(uint32_t n) { return self->call<uint32_t, uint32_t>("countdown", n); }
+};
+
+// `run` and `calls` are the modules `loop` and `calls` of the Rust node's gas
+// vectors (gofractally/psibase, rust/node/psizam/tests/engine-data/gas-vectors.txt),
+// which pin what a call uses and where the engine looks at what is left.
+constexpr std::string_view fuel_service = R"((module
+  (import "env" "charge" (func $charge (param i64) (result i32)))
+  (import "env" "must_charge" (func $must_charge (param i64)))
+  (import "env" "left" (func $left (result i64)))
+  (import "env" "reenter" (func $reenter (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "run") (param $n i32) (result i32) (local $i i32) (local $x i32)
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+      (local.set $x (i32.add (i32.mul (local.get $x) (i32.const 31)) (local.get $i)))
+      (i32.store (i32.and (local.get $x) (i32.const 0xfffc)) (local.get $x))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $next)))
+    (local.get $x))
+  (func $leaf (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))
+  (func $twice (param i32) (result i32) (call $leaf (call $leaf (local.get 0))))
+  (func (export "calls") (param i32) (result i32)
+    (i32.add (call $twice (local.get 0)) (call $twice (call $twice (local.get 0)))))
+  (func (export "fill") (param $n i32) (result i32)
+    (memory.fill (i32.const 0) (i32.const 7) (local.get $n))
+    (i32.const 0))
+  (func (export "spin") (loop $l (br $l)))
+  (func (export "unreachable") unreachable)
+  (func (export "charge") (param i64) (result i32) (call $charge (local.get 0)))
+  (func (export "must_charge") (param i64) (call $must_charge (local.get 0)))
+  (func (export "charge_spin") (param i64) (drop (call $charge (local.get 0))) (loop $l (br $l)))
+  (func (export "left") (result i64) (call $left))
+  (func (export "countdown") (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0))
+      (then (i32.const 0))
+      (else (i32.add (i32.const 1) (call $reenter (i32.sub (local.get 0) (i32.const 1)))))))
+))";
+
+wt::runtime<fuel_host> make_fuel_runtime(bool fuel)
+{
+   wt::engine_options options;
+   options.fuel = fuel;
+   wt::runtime<fuel_host> rt(options);
+   rt.add<&fuel_host::charge>("env", "charge")
+       .add<&fuel_host::must_charge>("env", "must_charge")
+       .add<&fuel_host::left>("env", "left")
+       .add<&fuel_host::reenter>("env", "reenter");
+   return rt;
+}
+
+struct fuel_fixture {
+   wt::runtime<fuel_host>  rt;
+   fuel_host               h;
+   wt::instance<fuel_host> inst;
+   explicit fuel_fixture(bool fuel = true) : rt(make_fuel_runtime(fuel)), inst(rt, rt.compile(fuel_service), h)
+   {
+      h.self = &inst;
+   }
+   // What a call uses when it is given plenty.
+   uint64_t used(auto&& call)
+   {
+      constexpr uint64_t plenty = uint64_t(1) << 40;
+      inst.set_fuel(plenty);
+      call();
+      return plenty - *inst.fuel();
+   }
+};
+
+constexpr uint64_t all_fuel = ~uint64_t(0);
+
+}  // namespace
+
+TEST_CASE("wasmtime: fuel is counted only by an engine whose options ask for it")
+{
+   CHECK(!wt::engine_options{}.fuel);
+   {
+      // Without: there is none to read, setting it does nothing, a charge
+      // takes nothing, and a loop runs to its end however little was "set"
+      fuel_fixture f(false);
+      auto&        i = f.inst;
+      CHECK(i.fuel() == std::nullopt);
+      i.set_fuel(1);
+      CHECK(i.fuel() == std::nullopt);
+      CHECK(i.charge_fuel(1'000'000));
+      const auto plain = i.call<uint32_t, uint32_t>("run", 100);
+      CHECK(i.call<uint32_t, uint64_t>("charge", 1'000'000) == 1);
+      CHECK(i.call<uint64_t>("left") == all_fuel);
+      CHECK(i.call<uint32_t, uint32_t>("countdown", 5) == 5);
+      // With: the same module computes the same
+      fuel_fixture g(true);
+      CHECK(g.inst.call<uint32_t, uint32_t>("run", 100) == plain);
+   }
+   {
+      // An instance begins with all there is
+      fuel_fixture f;
+      CHECK(f.inst.fuel() == all_fuel);
+   }
+   {
+      // The code of the two engines is not the same code: an artifact of
+      // one does not load into the other
+      auto with    = make_fuel_runtime(true);
+      auto without = make_fuel_runtime(false);
+      auto counted = with.compile(fuel_service).serialize();
+      auto plain   = without.compile(fuel_service).serialize();
+      CHECK(counted != plain);
+      CHECK_THROWS_AS(without.load(counted), wt::error);
+      CHECK_THROWS_AS(with.load(plain), wt::error);
+      fuel_host               h;
+      wt::instance<fuel_host> loaded(with, with.load(counted), h);
+      h.self = &loaded;
+      loaded.set_fuel(5000);
+      CHECK(loaded.call<uint32_t, uint32_t>("run", 100) != 0);
+      CHECK(loaded.fuel() == uint64_t(5000 - 2006));
+   }
+}
+
+TEST_CASE("wasmtime: a call uses the fuel the gas vectors say and stops when it has none")
+{
+   fuel_fixture f;
+   auto&        i = f.inst;
+   // What `run(100)` and `calls(5)` use
+   CHECK(f.used([&] { i.call<uint32_t, uint32_t>("run", 100); }) == 2006);
+   CHECK(f.used([&] { i.call<uint32_t, uint32_t>("calls", 5); }) == 43);
+   // One turn of the loop more is the same amount more
+   const auto turn = f.used([&] { i.call<uint32_t, uint32_t>("run", 101); }) - 2006;
+   CHECK(turn == 20);
+   CHECK(f.used([&] { i.call<uint32_t, uint32_t>("run", 150); }) == 2006 + 50 * turn);
+   // A bulk memory instruction: one for each byte as well (the vectors' `fill`)
+   CHECK(f.used([&] { i.call<uint32_t, uint32_t>("fill", 4096); }) == 4102);
+   CHECK(f.used([&] { i.call<uint32_t, uint32_t>("fill", 1000); }) == 1006);
+
+   struct vector {
+      const char* name;
+      uint32_t    argument;
+      uint64_t    given;
+      bool        ends;
+      uint64_t    left;
+   };
+   // (the lines of `loop` and `calls` around what they use: the engine looks
+   // at what is left at the head of a loop and at the entry of a function,
+   // so a call that is given a little too little still ends, with none left)
+   const vector vectors[] = {
+       {"run", 100, 0, false, 0},       {"run", 100, 1, false, 0},
+       {"run", 100, 1003, false, 0},    {"run", 100, 2001, false, 0},
+       {"run", 100, 2002, true, 0},     {"run", 100, 2005, true, 0},
+       {"run", 100, 2006, true, 0},     {"run", 100, 2007, true, 1},
+       {"run", 100, 3006, true, 1000},  {"calls", 5, 0, false, 0},
+       {"calls", 5, 1, false, 0},       {"calls", 5, 39, false, 0},
+       {"calls", 5, 40, true, 0},       {"calls", 5, 43, true, 0},
+       {"calls", 5, 44, true, 1},       {"calls", 5, 1043, true, 1000},
+   };
+   for (const auto& v : vectors)
+   {
+      INFO(v.name << "(" << v.argument << ") given " << v.given);
+      i.set_fuel(v.given);
+      if (v.ends)
+      {
+         CHECK_NOTHROW(i.call<uint32_t, uint32_t>(v.name, v.argument));
+         CHECK(i.fuel() == v.left);
+      }
+      else
+      {
+         CHECK(trap_of([&] { i.call<uint32_t, uint32_t>(v.name, v.argument); }) ==
+               wt::trap_kind::out_of_fuel);
+         // Out of fuel is out of fuel: none is left, and the instance is
+         // usable again once it is given some
+         CHECK(i.fuel() == uint64_t(0));
+      }
+   }
+   // A loop without end ends
+   i.set_fuel(100'000);
+   CHECK(trap_of([&] { i.call("spin"); }) == wt::trap_kind::out_of_fuel);
+   CHECK(i.fuel() == uint64_t(0));
+   // Fuel is the instance's, not a call's: it is not reset between calls
+   i.set_fuel(2 * 2006 + 5);
+   i.call<uint32_t, uint32_t>("run", 100);
+   i.call<uint32_t, uint32_t>("run", 100);
+   CHECK(i.fuel() == uint64_t(5));
+   CHECK(trap_of([&] { i.call<uint32_t, uint32_t>("run", 100); }) == wt::trap_kind::out_of_fuel);
+   // Another trap is what it was, and takes no fuel away but what ran
+   i.set_fuel(1000);
+   CHECK(trap_of([&] { i.call("unreachable"); }) == wt::trap_kind::unreachable);
+   CHECK(*i.fuel() > 990);
+   CHECK(*i.fuel() < 1000);
+}
+
+TEST_CASE("wasmtime: a host function takes fuel for itself and sees what its caller has left")
+{
+   fuel_fixture f;
+   auto&        i = f.inst;
+   // What the call costs without the charge, then with: exactly the charge more
+   const auto base = f.used([&] { CHECK(i.call<uint32_t, uint64_t>("charge", 0) == 1); });
+   CHECK(base > 0);
+   CHECK(base < 10);
+   CHECK(f.used([&] { CHECK(i.call<uint32_t, uint64_t>("charge", 100) == 1); }) == base + 100);
+   CHECK(f.used([&] { i.call<void, uint64_t>("must_charge", 7); }) > 7);
+
+   // Exactly what is left can be taken
+   i.set_fuel(base + 500);
+   CHECK(i.call<uint32_t, uint64_t>("charge", 500) == 1);
+   CHECK(i.fuel() == uint64_t(0));
+   // More than is left: the host function is told, none is left, and wasm
+   // that goes on stops where it next looks
+   i.set_fuel(1000);
+   CHECK(i.call<uint32_t, uint64_t>("charge", 1001) == 0);
+   CHECK(i.fuel() == uint64_t(0));
+   CHECK(trap_of([&] { i.call<uint32_t, uint32_t>("run", 1); }) == wt::trap_kind::out_of_fuel);
+   i.set_fuel(1000);
+   CHECK(trap_of([&] { i.call<void, uint64_t>("charge_spin", 5000); }) == wt::trap_kind::out_of_fuel);
+   // A host function that must have it fails the call itself
+   i.set_fuel(1000);
+   auto must = [&](uint64_t amount) { i.call<void, uint64_t>("must_charge", amount); };
+   CHECK_THROWS_WITH(must(5000), "out of fuel in a host function");
+   CHECK(i.fuel() == uint64_t(0));
+   i.set_fuel(1000);
+   CHECK_NOTHROW(must(900));
+
+   // Inside a host function: what was left when wasm made the call
+   i.set_fuel(1000);
+   const auto seen = i.call<uint64_t>("left");
+   CHECK(seen < 1000);
+   CHECK(seen > 990);
+   CHECK(seen >= *i.fuel());
+   // A host function that calls back into the instance: one count for all of it
+   const auto three = f.used([&] { CHECK(i.call<uint32_t, uint32_t>("countdown", 3) == 3); });
+   const auto four  = f.used([&] { CHECK(i.call<uint32_t, uint32_t>("countdown", 4) == 4); });
+   const auto five  = f.used([&] { CHECK(i.call<uint32_t, uint32_t>("countdown", 5) == 5); });
+   CHECK(four > three);
+   CHECK(five - four == four - three);
+   i.set_fuel(three);
+   CHECK_NOTHROW(i.call<uint32_t, uint32_t>("countdown", 3));
+   i.set_fuel(three / 2);
+   CHECK(trap_of([&] { i.call<uint32_t, uint32_t>("countdown", 3); }) == wt::trap_kind::out_of_fuel);
+}

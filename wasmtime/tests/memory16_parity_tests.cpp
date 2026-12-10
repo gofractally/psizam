@@ -97,7 +97,7 @@ TEST_CASE("memory16: shipping identity binds the canonical fork and shim ABI", "
    std::cout << "Wasmtime build identity: " << identity << '\n';
    CHECK(identity.find("git+https://github.com/gofractally/wasmtime") != std::string_view::npos);
    CHECK(identity.find("247586ca11665d00f79027e317dcf1914e2de5cf") != std::string_view::npos);
-   CHECK(identity.find(" ABI 8 ") != std::string_view::npos);
+   CHECK(identity.find(" ABI 9 ") != std::string_view::npos);
    CHECK(identity.find(" memory16-v1;") != std::string_view::npos);
 }
 
