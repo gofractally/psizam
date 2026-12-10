@@ -40,6 +40,7 @@ extern "C" {
 #include <map>
 #include <optional>
 #include <set>
+#include <type_traits>
 #include <unordered_map>
 
 namespace psizam::detail {
@@ -81,6 +82,17 @@ namespace psizam::detail {
 
    // ELF stack-size records use relocations to identify their function. A
    // section symbol plus addend is common, so names alone are insufficient.
+   // LLVM 23 removed the address-size argument of DataExtractor's constructor.
+   // Only ULEB128 values are read through it here, and they do not depend on
+   // an address size.
+   template <typename Extractor = llvm::DataExtractor>
+   static Extractor little_endian_extractor(llvm::StringRef bytes) {
+      if constexpr (std::is_constructible_v<Extractor, llvm::StringRef, bool, uint8_t>)
+         return Extractor(bytes, true, 8);
+      else
+         return Extractor(bytes, true);
+   }
+
    using native_function_key = std::pair<uint64_t, uint64_t>; // section, value
    static llvm::Expected<std::map<native_function_key, uint64_t>>
    read_native_stack_sizes(const llvm::object::ObjectFile& obj) {
@@ -118,7 +130,7 @@ namespace psizam::detail {
                   return llvm::createStringError("duplicate stack-size relocation");
             }
          }
-         llvm::DataExtractor data(*contents, true, 8);
+         auto data = little_endian_extractor(*contents);
          uint64_t offset = 0;
          size_t count = 0;
          while (offset < contents->size()) {
