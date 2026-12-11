@@ -306,20 +306,23 @@ set(softfloat_sources
     ${SOFTFLOAT_SRC}/f128M_le_quiet.c
     ${SOFTFLOAT_SRC}/f128M_lt_quiet.c)
 
-# Generate platform.h for softfloat at configure time
+# Generate platform.h for softfloat at configure time. file(CONFIGURE) leaves
+# the file alone when its text is the same; file(WRITE) gave it a new time at
+# every run of CMake, and every softfloat object and all that links the
+# library was then built again.
 set(SOFTFLOAT_PLATFORM_DIR ${CMAKE_CURRENT_BINARY_DIR}/softfloat_platform)
 file(MAKE_DIRECTORY ${SOFTFLOAT_PLATFORM_DIR})
-file(WRITE ${SOFTFLOAT_PLATFORM_DIR}/platform.h
-"#define LITTLEENDIAN 1\n"
-"#ifdef __GNUC_STDC_INLINE__\n"
-"#define INLINE inline\n"
-"#else\n"
-"#define INLINE extern inline\n"
-"#endif\n"
-"#define SOFTFLOAT_BUILTIN_CLZ 1\n"
-"#define SOFTFLOAT_INTRINSIC_INT128 1\n"
-"#include \"opts-GCC.h\"\n"
-)
+file(CONFIGURE OUTPUT ${SOFTFLOAT_PLATFORM_DIR}/platform.h CONTENT
+"#define LITTLEENDIAN 1
+#ifdef __GNUC_STDC_INLINE__
+#define INLINE inline
+#else
+#define INLINE extern inline
+#endif
+#define SOFTFLOAT_BUILTIN_CLZ 1
+#define SOFTFLOAT_INTRINSIC_INT128 1
+#include \"opts-GCC.h\"
+" @ONLY)
 
 add_library(softfloat STATIC ${softfloat_sources})
 target_compile_definitions(softfloat PUBLIC
