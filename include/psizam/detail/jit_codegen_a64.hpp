@@ -4765,7 +4765,7 @@ namespace psizam::detail {
 
       static void on_call_indirect_error() { signal_throw<wasm_interpreter_exception>("call_indirect out of range"); }
       static void on_type_error() { signal_throw<wasm_interpreter_exception>("call_indirect incorrect function type"); }
-      static void on_stack_overflow() { signal_throw<wasm_interpreter_exception>("stack overflow"); }
+      static void on_stack_overflow() { signal_throw<wasm_stack_overflow_exception>("stack overflow"); }
 
       // Bulk memory/table runtime helpers
       static void memory_init_impl(void* ctx, uint32_t seg_idx, uint32_t dest, uint32_t src, uint32_t count) {

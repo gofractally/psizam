@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -23,6 +24,37 @@
 #include <vector>
 
 namespace psizam {
+   namespace detail {
+      // The size in bytes of the linear memory at `memory` as it is now. The
+      // allocator keeps it in the prefix page before the memory
+      // (wasm_allocator::mem_size_offset), where the bounds checks of the
+      // engines read it. No memory: no bytes.
+      inline uint64_t host_memory_size(const char* memory) {
+         uint64_t size = 0;
+         if (memory)
+            std::memcpy(&size, memory + wasm_allocator::mem_size_offset(), sizeof(size));
+         return size;
+      }
+
+      // What a host function is handed of the instance's memory must be the
+      // instance's: `count` elements of `elem` bytes at `ptr`, all of them
+      // inside the memory. It is compared, not read: a pointer outside is a
+      // wasm_host_memory_exception and is not mistaken for an access out of
+      // bounds inside wasm, which the same fault in the guard pages would
+      // be. Of no elements nothing is handed over, and where the pointer is
+      // does not matter; a 16-bit memory refuses a pointer past its end
+      // even then, as it did.
+      inline void check_host_range(const char* memory, uint64_t ptr, uint64_t count, uint64_t elem,
+                                   const char* what, bool memory16 = false) {
+         if (count == 0 && !memory16)
+            return;
+         const uint64_t size = host_memory_size(memory);
+         PSIZAM_ASSERT(ptr <= size && count <= (size - ptr) / elem, wasm_host_memory_exception, what);
+      }
+      inline constexpr const char* host_span_outside = "host span is outside linear memory";
+      inline constexpr const char* host_pointer_outside = "host pointer is outside linear memory";
+   }
+
    // Import detail types used in public template signatures and struct members
    using detail::execution_interface;
    using detail::operand_stack_elem;
@@ -128,6 +160,15 @@ namespace psizam {
          return get_interface().validate_null_terminated_pointer(ptr);
       }
 
+      // The compare of detail::check_host_range, for the arguments this
+      // context converts. An interface of the embedder's own keeps its own
+      // account of its memory and is not asked.
+      inline void check_host_range(uint64_t ptr, uint64_t count, uint64_t elem, const char* what) const {
+         if constexpr (std::is_same_v<Execution_Interface, execution_interface>)
+            detail::check_host_range(static_cast<const char*>(interface.get_memory()), ptr, count, elem,
+                                     what, interface._memory16);
+      }
+
       Host_Type* host;
       Execution_Interface interface;
    };
@@ -159,6 +200,7 @@ namespace psizam {
       template <typename T>
       auto from_wasm(wasm_ptr_t ptr, wasm_size_t len, tag<T> = {}) const
          -> std::enable_if_t<is_span_type_v<T>, T> {
+         this->check_host_range(ptr, len, sizeof(typename T::value_type), detail::host_span_outside);
          auto p = this->template validate_pointer<typename T::value_type>(ptr, len);
          return {static_cast<typename T::pointer>(p), len};
       }
@@ -167,6 +209,7 @@ namespace psizam {
       auto from_wasm(wasm_ptr_t ptr, wasm_size_t len, tag<T> = {}) const
          -> std::enable_if_t< is_argument_proxy_type_v<T> &&
                               is_span_type_v<typename T::proxy_type>, T> {
+         this->check_host_range(ptr, len, sizeof(typename T::pointee_type), detail::host_span_outside);
          auto p = this->template validate_pointer<typename T::pointee_type>(ptr, len);
          return {p, len};
       }
@@ -175,6 +218,7 @@ namespace psizam {
       auto from_wasm(wasm_ptr_t ptr, tag<T> = {}) const
          -> std::enable_if_t< is_argument_proxy_type_v<T> &&
                               std::is_pointer_v<typename T::proxy_type>, T> {
+         this->check_host_range(ptr, 1, sizeof(typename T::pointee_type), detail::host_pointer_outside);
          auto p = this->template validate_pointer<typename T::pointee_type>(ptr, 1);
          return {p};
       }
@@ -557,6 +601,7 @@ namespace psizam {
             constexpr std::size_t len_idx = Reversed ? 0 : 1;
             wasm_ptr_t ptr = args[offset + ptr_idx].i32;
             wasm_size_t len = args[offset + len_idx].i32;
+            check_host_range(memory, ptr, len, sizeof(value_type), host_span_outside, Memory16);
             if constexpr (Memory16)
                execution_interface{memory, nullptr, fp_mode::fast, true}.template validate_pointer<value_type>(ptr, len);
             void* addr = memory + ptr;
@@ -576,6 +621,7 @@ namespace psizam {
                constexpr std::size_t len_idx = Reversed ? 0 : 1;
                wasm_ptr_t ptr = args[offset + ptr_idx].i32;
                wasm_size_t len = args[offset + len_idx].i32;
+               check_host_range(memory, ptr, len, sizeof(pointee_type), host_span_outside, Memory16);
                if constexpr (Memory16)
                   execution_interface{memory, nullptr, fp_mode::fast, true}.template validate_pointer<pointee_type>(ptr, len);
                void* addr = memory + ptr;
@@ -590,6 +636,7 @@ namespace psizam {
                // argument_proxy<U*> — consumes 1 slot: ptr
                using pointee_type = typename T::pointee_type;
                wasm_ptr_t ptr = args[offset].i32;
+               check_host_range(memory, ptr, 1, sizeof(pointee_type), host_pointer_outside, Memory16);
                if constexpr (Memory16)
                   execution_interface{memory, nullptr, fp_mode::fast, true}.template validate_pointer<pointee_type>(ptr, 1);
                void* addr = memory + ptr;

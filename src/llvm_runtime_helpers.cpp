@@ -129,7 +129,7 @@ int64_t __psizam_call_host_full(void* ctx, uint32_t func_idx,
          if (!c.get_module().stack_limit_is_bytes) {
             const auto depth = c.get_remaining_call_depth();
             if (depth <= 1)
-               throw wasm_interpreter_exception("stack overflow");
+               throw wasm_stack_overflow_exception("stack overflow");
             c.set_max_call_depth(depth - 1);
          }
          const auto result = dispatch_host(c, func_idx, static_cast<native_value*>(args_buf));
@@ -273,12 +273,12 @@ void __psizam_call_depth_dec(void* ctx) {
    if (c.get_module().stack_limit_is_bytes) return;
    uint32_t depth = c.get_remaining_call_depth();
    if (depth == 0) {
-      escape_or_throw<wasm_interpreter_exception>("stack overflow");
+      escape_or_throw<wasm_stack_overflow_exception>("stack overflow");
    }
    uint32_t new_depth = depth - 1;
    c.set_max_call_depth(new_depth);
    if (new_depth == 0) {
-      escape_or_throw<wasm_interpreter_exception>("stack overflow");
+      escape_or_throw<wasm_stack_overflow_exception>("stack overflow");
    }
 }
 
@@ -298,7 +298,8 @@ void __psizam_trap(void* ctx, uint32_t trap_code) {
       case 4:  msg = "undefined element"; break;
       case 5:  // memory OOB — use wasm_memory_exception
          escape_or_throw<wasm_memory_exception>("out of bounds memory access");
-      case 6:  msg = "stack overflow"; break;
+      case 6:  // the stack budget: a type of its own
+         escape_or_throw<wasm_stack_overflow_exception>("stack overflow");
       default: msg = "unknown trap"; break;
    }
    escape_or_throw<wasm_interpreter_exception>(msg);

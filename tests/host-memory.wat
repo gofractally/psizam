@@ -1,0 +1,23 @@
+;; Host functions that take a span, a span to write and a pointer, each called
+;; with whatever the test passes; a load, a grow and a recursion beside them.
+(module
+  (import "env" "span" (func $span (param i32 i32) (result i32)))
+  (import "env" "fill" (func $fill (param i32 i32)))
+  (import "env" "word" (func $word (param i32) (result i64)))
+  (memory 1 4)
+  (func (export "span") (param i32 i32) (result i32)
+    (call $span (local.get 0) (local.get 1)))
+  (func (export "fill") (param i32 i32)
+    (call $fill (local.get 0) (local.get 1)))
+  (func (export "word") (param i32) (result i64)
+    (call $word (local.get 0)))
+  (func (export "load") (param i32) (result i32)
+    (i32.load8_u (local.get 0)))
+  (func (export "store") (param i32 i32)
+    (i32.store8 (local.get 0) (local.get 1)))
+  (func (export "grow") (param i32) (result i32)
+    (memory.grow (local.get 0)))
+  (func $deep (export "deep") (param i32) (result i32)
+    (i32.add (call $deep (i32.add (local.get 0) (i32.const 1))) (i32.const 1)))
+  (func (export "trap") (result i32)
+    (unreachable)))

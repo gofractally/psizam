@@ -146,7 +146,7 @@ inline void on_unreachable()         { signal_throw<wasm_interpreter_exception>(
 inline void on_fp_error()            { signal_throw<wasm_interpreter_exception>("floating point error"); }
 inline void on_call_indirect_error() { signal_throw<wasm_interpreter_exception>("call_indirect out of range"); }
 inline void on_type_error()          { signal_throw<wasm_interpreter_exception>("call_indirect incorrect function type"); }
-inline void on_stack_overflow()      { signal_throw<wasm_interpreter_exception>("stack overflow"); }
+inline void on_stack_overflow()      { signal_throw<wasm_stack_overflow_exception>("stack overflow"); }
 
 // ── Bulk memory / table ops (may throw → longjmp) ───────────────────
 //

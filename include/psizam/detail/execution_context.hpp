@@ -786,7 +786,7 @@ namespace psizam::detail {
          if (function_index >= _mod->get_imported_functions_size()) {
             const uint32_t cost = _mod->native_function_byte_costs.at(function_index);
             PSIZAM_ASSERT(cost >= 16 && cost <= this->_remaining_call_depth,
-                          wasm_interpreter_exception, "stack overflow");
+                          wasm_stack_overflow_exception, "stack overflow");
          }
       }
 
@@ -1488,7 +1488,7 @@ namespace psizam::detail {
             type_check(ft);
             inc_pc();
             std::uint32_t frame_size = _mod->get_function_stack_size(index);
-            PSIZAM_ASSERT (frame_size <= _remaining_call_depth, wasm_interpreter_exception, "stack overflow");
+            PSIZAM_ASSERT (frame_size <= _remaining_call_depth, wasm_stack_overflow_exception, "stack overflow");
             scope_guard g{[this, saved = _remaining_call_depth]{ _remaining_call_depth = saved; }};
             _remaining_call_depth -= frame_size;
             push_call( activation_frame{ nullptr, 0, frame_size } );
@@ -1589,7 +1589,7 @@ namespace psizam::detail {
 
          // Check call depth for new function
          uint32_t new_frame_size = _mod->get_function_stack_size(new_index);
-         PSIZAM_ASSERT(new_frame_size <= _remaining_call_depth, wasm_interpreter_exception, "stack overflow");
+         PSIZAM_ASSERT(new_frame_size <= _remaining_call_depth, wasm_stack_overflow_exception, "stack overflow");
          _remaining_call_depth -= new_frame_size;
 
          // Save new function's arguments from stack top (pop in reverse)
@@ -1675,7 +1675,7 @@ namespace psizam::detail {
             return_pc = _state.pc + 1;
 
          std::uint32_t frame_size = _mod->get_function_stack_size(index);
-         PSIZAM_ASSERT (frame_size <= _remaining_call_depth, wasm_interpreter_exception, "stack overflow");
+         PSIZAM_ASSERT (frame_size <= _remaining_call_depth, wasm_stack_overflow_exception, "stack overflow");
          _remaining_call_depth -= frame_size;
 
          _as.push( activation_frame{ return_pc, _last_op_index, frame_size } );

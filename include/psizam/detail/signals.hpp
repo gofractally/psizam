@@ -275,7 +275,7 @@ namespace psizam::detail {
          // the interpreter would surface a wasm_exception / call-depth-exceeded
          // rather than a memory fault.  Classify as interp_trap.
          saved_exception = std::make_exception_ptr(
-            psizam::wasm_interpreter_exception{"jit control-flow corruption or stack overflow"});
+            psizam::wasm_engine_exception{"jit control-flow corruption or stack overflow"});
          escape_signal(-1, uap);
       }
 

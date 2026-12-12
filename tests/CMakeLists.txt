@@ -765,6 +765,21 @@ add_dependencies(psizam_proper_tail_jit2_tests psizam_proper_tail_fixture psizam
 add_test(NAME psizam_proper_tail_jit2_tests COMMAND psizam_proper_tail_jit2_tests)
 set_tests_properties(psizam_proper_tail_jit2_tests PROPERTIES TIMEOUT 120 LABELS "execution;resource;abi")
 
+# What a host function is handed of an instance's memory is compared with the
+# memory, and a pointer outside has a type of its own on every engine; so has
+# an exhausted stack.
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/host-memory.wasm"
+   COMMAND "${PSIZAM_WAT2WASM}" "${CMAKE_CURRENT_SOURCE_DIR}/host-memory.wat"
+      -o "${CMAKE_CURRENT_BINARY_DIR}/host-memory.wasm"
+   DEPENDS host-memory.wat VERBATIM)
+add_executable(psizam_host_memory_tests main.cpp host_memory_tests.cpp
+   "${CMAKE_CURRENT_BINARY_DIR}/host-memory.wasm")
+target_link_libraries(psizam_host_memory_tests PRIVATE psizam psizam-exec Catch2::Catch2)
+target_compile_definitions(psizam_host_memory_tests PRIVATE CATCH_CONFIG_NO_POSIX_SIGNALS
+   HOST_MEMORY_WASM="${CMAKE_CURRENT_BINARY_DIR}/host-memory.wasm")
+add_test(NAME execution.host-memory COMMAND psizam_host_memory_tests)
+set_tests_properties(execution.host-memory PROPERTIES TIMEOUT 120 LABELS "execution;quick")
+
 # Every ordinary C++ host continuation must retain a quota reservation even
 # when its guest caller used a proper tail call. Finite diagnostic, not timing.
 add_executable(psizam_host_tail_reentry_tests host_tail_reentry_tests.cpp)

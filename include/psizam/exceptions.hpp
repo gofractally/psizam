@@ -60,6 +60,26 @@ namespace psizam {
    DECLARE_EXCEPTION( span_exception,                    4020000, "span exception" )
    DECLARE_EXCEPTION( profile_exception,                 4030000, "profile exception" )
 
+   // Three causes a host has to tell from an ordinary trap have a type of
+   // their own. Each derives from the type that was thrown for it before, so
+   // a handler of that type catches it as it did.
+
+   // A host function was handed memory that is not the instance's: the
+   // pointer or the span of one of its arguments does not lie inside the
+   // linear memory as it is at the call. Not a wasm access out of bounds.
+   struct wasm_host_memory_exception : wasm_memory_exception {
+      using wasm_memory_exception::wasm_memory_exception;
+   };
+   // The stack budget, or the depth of calls, is used up.
+   struct wasm_stack_overflow_exception : wasm_interpreter_exception {
+      using wasm_interpreter_exception::wasm_interpreter_exception;
+   };
+   // The engine's own failure: a fault that is none of the module's doing.
+   // It says nothing about the module that ran.
+   struct wasm_engine_exception : wasm_interpreter_exception {
+      using wasm_interpreter_exception::wasm_interpreter_exception;
+   };
+
    // WASM exception payload — thrown by the WASM `throw` opcode.
    // Used to propagate unhandled WASM exceptions to the host as C++ exceptions.
    struct wasm_exception : public psizam::exception {

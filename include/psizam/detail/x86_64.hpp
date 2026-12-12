@@ -7793,7 +7793,7 @@ namespace psizam::detail {
       static void on_fp_error() { signal_throw<wasm_interpreter_exception>( "floating point error" ); }
       static void on_call_indirect_error() { signal_throw<wasm_interpreter_exception>( "call_indirect out of range" ); }
       static void on_type_error() { signal_throw<wasm_interpreter_exception>( "call_indirect incorrect function type" ); }
-      static void on_stack_overflow() { signal_throw<wasm_interpreter_exception>( "stack overflow" ); }
+      static void on_stack_overflow() { signal_throw<wasm_stack_overflow_exception>( "stack overflow" ); }
     public:
       template<class T> static void* pzam_address(T pointer) {
          if constexpr (std::is_null_pointer_v<T>) return nullptr;
