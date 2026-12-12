@@ -29,17 +29,17 @@ struct host
 {
 };
 
-// A service-shaped module: the entry point takes two i64 and does nothing,
-// among a number of other exports as a real service has.
+// A service-shaped module: the entry point takes its five numbers and does
+// nothing, among a number of other exports as a real service has.
 static const char* module_text = R"((module
   (memory (export "memory") 1)
   (func (export "start") (param i64))
-  (func (export "serve"))
-  (func (export "processTransaction"))
+  (func (export "serve") (param i32 i32))
+  (func (export "processTransaction") (param i32 i32))
   (func (export "verify"))
   (func (export "aaa") (param i32))
   (func (export "bbb") (param i32))
-  (func (export "called") (param i64 i64))
+  (func (export "called") (param i64 i64 i64 i32 i32))
 ))";
 
 template <typename F>
@@ -72,10 +72,16 @@ int main(int argc, char** argv)
    inst.set_stack_remaining(1 << 20);
 
    const double by_name = ns_per_call(
-       [&] { inst.call_discarding_results("called", uint64_t(1), uint64_t(2)); }, calls, 5);
-   auto         bound   = inst.bind<void(uint64_t, uint64_t)>("called");
-   const double handle  = ns_per_call([&] { bound(1, 2); }, calls, 5);
-   const double entered = ns_per_call([&] { inst.enter(wt::entry_point::called, 1, 2); }, calls, 5);
+       [&]
+       {
+          inst.call_discarding_results("called", uint64_t(1), uint64_t(2), uint64_t(3), uint32_t(4),
+                                       uint32_t(5));
+       },
+       calls, 5);
+   auto bound = inst.bind<void(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t)>("called");
+   const double handle  = ns_per_call([&] { bound(1, 2, 3, 4, 5); }, calls, 5);
+   const double entered =
+       ns_per_call([&] { inst.enter(wt::entry_point::called, {1, 2, 3, 4, 5}); }, calls, 5);
    std::printf("by name, every call:            %7.1f ns\n", by_name);
    std::printf("handle bound once, value array: %7.1f ns\n", handle);
    std::printf("entry point:                    %7.1f ns\n", entered);

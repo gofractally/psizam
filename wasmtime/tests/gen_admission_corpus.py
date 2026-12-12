@@ -10,8 +10,8 @@ Every module comes from a correct binary encoder and is valid except for ONE
 also sweeps things an engine may or may not support). The twist is named in the
 file name (NNNNN__family__name.wasm) and in a custom section called "twist", so
 a split says what caused it. Every module exports two empty functions,
-`start` (i64)->() and `called` (i64,i64)->(), unless the twist is about the
-header or the sections themselves.
+`start` (i64)->() and `called` (i64,i64,i64,i32,i32)->(), unless the twist is
+about the header or the sections themselves.
 
 --count 0 writes the whole catalogue once, in catalogue order. --count N picks
 N entries at random. The seed also decides the incidental choices (constants,
@@ -85,6 +85,8 @@ def B(*xs):
 I32, I64, F32, F64, V128, FUNCREF, EXTERNREF = (B(x) for x in (0x7F, 0x7E, 0x7D, 0x7C, 0x7B, 0x70, 0x6F))
 END, UNREACHABLE, DROP, NOP = B(0x0B), B(0x00), B(0x1A), B(0x01)
 C0 = B(0x41, 0x00)  # i32.const 0
+# The values a call of type 0 (start's) and of type 1 (called's) takes.
+ARGS = {0: B(0x42, 0), 1: B(0x42, 0) * 3 + C0 * 2}
 
 
 def ft(params, results):
@@ -129,7 +131,7 @@ class Mod:
 
     def __init__(self, rng):
         self.r = rng
-        self.types = [ft([I64], []), ft([I64, I64], []), ft([], [])]
+        self.types = [ft([I64], []), ft([I64, I64, I64, I32, I32], []), ft([], [])]
         if rng.random() < 0.5:  # an unused type; twists never hard-code indices above 2
             pick = lambda: [rng.choice([I32, I64, F32, F64]) for _ in range(rng.randrange(3))]
             self.types.append(ft(pick(), pick()[:1]))
@@ -1330,7 +1332,7 @@ def t_call_indirect(op, type_idx, table_idx, tables, tb=FUNCREF, padded=False):
     def f(m):
         m.table(tables, tb)
         enc = (pad(type_idx, 2) + pad(table_idx, 2)) if padded else (u(type_idx) + u(table_idx))
-        code(m, B(0x42, 0) * {0: 1, 1: 2}.get(type_idx, 0) + C0 + B(op) + enc)
+        code(m, ARGS.get(type_idx, b"") + C0 + B(op) + enc)
 
     return f
 
@@ -1346,7 +1348,7 @@ for op, on in ((0x11, "call-indirect"), (0x13, "return-call-indirect")):
     add("calls", "%s-table-byte-7f" % on, lambda m, op=op: (m.table(), code(m, C0 + B(op, 2, 0x7F))) and None)
 for target, tn in ((0, "start"), (1, "called")):
     add("calls", "return-call-%s-from-same-type" % tn,
-        lambda m, target=target: m.fn(target, body(B(0x42, 0) * (target + 1) + B(0x12, target))) and None)
+        lambda m, target=target: m.fn(target, body(ARGS[target] + B(0x12, target))) and None)
 add("calls", "return-call-result-mismatch",
     lambda m: m.fn(m.ty([], [I32]), body(B(0x42, 0, 0x12, 0))) and None)
 

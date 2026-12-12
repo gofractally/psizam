@@ -1351,12 +1351,24 @@ TEST_CASE("wasmtime: entry points are found once per module and entered without 
    struct none {};
    constexpr std::string_view text = R"((module
      (global $sum (mut i64) (i64.const 0))
+     (global $words (mut i64) (i64.const 0))
      (global $started (mut i64) (i64.const 0))
+     (global $next (mut i32) (i32.const 1024))
+     (func $pair (param i32 i32)
+        (global.set $words (i64.or (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32))
+                                   (i64.extend_i32_u (local.get 1)))))
      (func (export "start") (param i64) (global.set $started (local.get 0)))
-     (func (export "called") (param i64 i64) (global.set $sum (i64.add (global.get $sum)
-        (i64.add (local.get 0) (local.get 1)))))
-     (func (export "processTransaction") (unreachable))
+     (func (export "called") (param i64 i64 i64 i32 i32)
+        (global.set $sum (i64.add (global.get $sum)
+           (i64.add (local.get 0) (i64.add (local.get 1) (local.get 2)))))
+        (call $pair (local.get 3) (local.get 4)))
+     (func (export "processTransaction") (param i32 i32) (unreachable))
+     (func (export "recv") (param i32 i32) (call $pair (local.get 0) (local.get 1)))
+     (func (export "psibase_alloc") (param i32) (result i32)
+        (global.get $next)
+        (global.set $next (i32.add (global.get $next) (local.get 0))))
      (func (export "sum") (result i64) (global.get $sum))
+     (func (export "words") (result i64) (global.get $words))
      (func (export "started") (result i64) (global.get $started))
    ))";
    wt::runtime<none>  rt;
@@ -1367,49 +1379,122 @@ TEST_CASE("wasmtime: entry points are found once per module and entered without 
    CHECK(inst.has_entry(wt::entry_point::start));
    CHECK(inst.has_entry(wt::entry_point::called));
    CHECK(inst.has_entry(wt::entry_point::process_transaction));
+   CHECK(inst.has_entry(wt::entry_point::recv));
+   CHECK(inst.has_entry(wt::entry_point::alloc));
    CHECK_FALSE(inst.has_entry(wt::entry_point::serve));
+   CHECK_FALSE(inst.has_entry(wt::entry_point::close));
 
-   inst.enter(wt::entry_point::start, 0x1122334455667788ull);
+   CHECK(inst.enter(wt::entry_point::start, {0x1122334455667788ull}) == 0);
    CHECK(inst.call<uint64_t>("started") == 0x1122334455667788ull);
+   // Every argument reaches its parameter; an i32 parameter takes the low
+   // half of its argument.
    for (uint64_t i = 1; i <= 1000; ++i)
-      inst.enter(wt::entry_point::called, i, 0xffffffff00000000ull);
-   CHECK(inst.call<uint64_t>("sum") == 500500 + 1000 * 0xffffffff00000000ull);
+      inst.enter(wt::entry_point::called,
+                 {i, 0xffffffff00000000ull, 7, 0x1234567880000001ull, ~0ull});
+   CHECK(inst.call<uint64_t>("sum") == 500500 + 1000 * (0xffffffff00000000ull + 7));
+   CHECK(inst.call<uint64_t>("words") == 0x80000001ffffffffull);
+   const uint64_t two[] = {3, 4};
+   CHECK(inst.enter(wt::entry_point::recv, std::span<const uint64_t>(two)) == 0);
+   CHECK(inst.call<uint64_t>("words") == 0x0000000300000004ull);
+   // psibase_alloc is the one entry point that returns a value.
+   CHECK(inst.alloc(100) == 1024);
+   CHECK(inst.alloc(0xfffffff0u) == 1124);
+   CHECK(inst.enter(wt::entry_point::alloc, {0x100000000ull}) == 1124 + 0xfffffff0u);
 
    // An absent entry point is an error that names it; nothing runs.
-   CHECK_THROWS_WITH(inst.enter(wt::entry_point::serve),
+   CHECK_THROWS_WITH(inst.enter(wt::entry_point::serve, {0, 0}),
                      Catch::Matchers::Contains("no callable export named serve"));
+   CHECK_THROWS_WITH(inst.enter(wt::entry_point::close, {0, 0}),
+                     Catch::Matchers::Contains("no callable export named close"));
+   // So is a call without one argument for each parameter.
+   const uint64_t sum = inst.call<uint64_t>("sum");
+   CHECK_THROWS_WITH(inst.enter(wt::entry_point::called, {1, 2}),
+                     Catch::Matchers::Contains("export called does not take the given arguments"));
+   CHECK_THROWS_WITH(inst.enter(wt::entry_point::called, {1, 2, 3, 4, 5, 6}),
+                     Catch::Matchers::Contains("export called does not take the given arguments"));
+   CHECK_THROWS_WITH(inst.enter(wt::entry_point::start, {}),
+                     Catch::Matchers::Contains("export start does not take the given arguments"));
+   CHECK_THROWS_WITH(
+       inst.enter(wt::entry_point::alloc, {1, 2}),
+       Catch::Matchers::Contains("export psibase_alloc does not take the given arguments"));
+   CHECK(inst.call<uint64_t>("sum") == sum);
    // A trap inside one is reported as a trap and the instance stays usable.
-   CHECK(trap_of([&] { inst.enter(wt::entry_point::process_transaction); }) ==
+   CHECK(trap_of([&] { inst.enter(wt::entry_point::process_transaction, {0, 0}); }) ==
          wt::trap_kind::unreachable);
-   inst.enter(wt::entry_point::called, 1, 1);
+   inst.enter(wt::entry_point::called, {1, 1, 1, 0, 0});
+   CHECK(inst.call<uint64_t>("sum") == sum + 3);
 
    // A module loaded from its compiled form has the same entry points.
    auto               artifact = compiled.serialize();
    wt::instance<none> loaded(rt, rt.load(artifact), n);
    CHECK(loaded.has_entry(wt::entry_point::called));
+   CHECK(loaded.has_entry(wt::entry_point::alloc));
    CHECK_FALSE(loaded.has_entry(wt::entry_point::serve));
-   loaded.enter(wt::entry_point::called, 2, 3);
-   CHECK(loaded.call<uint64_t>("sum") == 5);
+   loaded.enter(wt::entry_point::called, {2, 3, 4, 5, 6});
+   CHECK(loaded.call<uint64_t>("sum") == 9);
+   CHECK(loaded.call<uint64_t>("words") == 0x0000000500000006ull);
+   CHECK(loaded.alloc(8) == 1024);
+
+   // All seven, each with its own signature.
+   wt::instance<none> all(rt,
+                          rt.compile(R"((module
+     (func (export "start") (param i64))
+     (func (export "called") (param i64 i64 i64 i32 i32))
+     (func (export "serve") (param i32 i32))
+     (func (export "processTransaction") (param i32 i32))
+     (func (export "recv") (param i32 i32))
+     (func (export "close") (param i32 i32))
+     (func (export "psibase_alloc") (param i32) (result i32) (local.get 0))
+   ))"),
+                          n);
+   for (auto which :
+        {wt::entry_point::start, wt::entry_point::called, wt::entry_point::serve,
+         wt::entry_point::process_transaction, wt::entry_point::recv, wt::entry_point::close,
+         wt::entry_point::alloc})
+      CHECK(all.has_entry(which));
+   all.enter(wt::entry_point::serve, {1, 2});
+   all.enter(wt::entry_point::close, {1, 2});
+   CHECK(all.alloc(77) == 77);
 
    // An entry point's name with any other signature is not compiled: a
-   // result, a different parameter type or count, or an export of that name
-   // that is not a function.
+   // result too many or too few, a different parameter type or count, or an
+   // export of that name that is not a function.
    for (std::string_view wrong : {
-            R"((module (func (export "called") (param i64 i64) (result i32) (i32.const 0))))",
-            R"((module (func (export "called") (param i64 i32))))",
-            R"((module (func (export "called") (param i64))))",
+            R"((module (func (export "called") (param i64 i64))))",
+            R"((module (func (export "called") (param i64 i64 i64 i32 i32) (result i32) (i32.const 0))))",
+            R"((module (func (export "called") (param i64 i64 i64 i32 i64))))",
+            R"((module (func (export "called") (param i64 i64 i32 i32 i32))))",
+            R"((module (func (export "called") (param i64 i64 i64 i32))))",
+            R"((module (func (export "called") (param i64 i64 i64 i32 i32 i32))))",
+            R"((module (func (export "called") (param i64 i64 i64 i32 f32))))",
             R"((module (func (export "start"))))",
+            R"((module (func (export "start") (param i32))))",
+            R"((module (func (export "start") (param i64) (result i64) (i64.const 0))))",
+            R"((module (func (export "serve"))))",
             R"((module (func (export "serve") (param i64))))",
-            R"((module (func (export "processTransaction") (result i64) (i64.const 0))))",
+            R"((module (func (export "serve") (param i32 i64))))",
+            R"((module (func (export "processTransaction"))))",
+            R"((module (func (export "processTransaction") (param i32 i32) (result i64) (i64.const 0))))",
+            R"((module (func (export "recv") (param i32))))",
+            R"((module (func (export "close") (param i32 i32 i32))))",
+            R"((module (func (export "psibase_alloc") (param i32))))",
+            R"((module (func (export "psibase_alloc") (param i32) (result i64) (i64.const 0))))",
+            R"((module (func (export "psibase_alloc") (param i64) (result i32) (i32.const 0))))",
+            R"((module (func (export "psibase_alloc") (param i32 i32) (result i32) (i32.const 0))))",
+            R"((module (func (export "psibase_alloc") (result i32) (i32.const 0))))",
             R"((module (memory (export "called") 1)))",
+            R"((module (global (export "psibase_alloc") i32 (i32.const 0))))",
         })
    {
       INFO(wrong);
-      CHECK_THROWS_AS(rt.compile(wrong), wt::error);
+      CHECK_THROWS_WITH(
+          rt.compile(wrong),
+          Catch::Matchers::Contains("does not have the signature of that entry point"));
    }
    // A module with no entry points at all is still a module.
    wt::instance<none> bare(rt, rt.compile(R"((module (func (export "f"))))"), n);
    CHECK_FALSE(bare.has_entry(wt::entry_point::called));
+   CHECK_FALSE(bare.has_entry(wt::entry_point::alloc));
 }
 
 namespace {

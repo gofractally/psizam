@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -148,8 +149,8 @@ namespace abi {
                                 size_t* results_len, size_t capacity);
    void      pzwt_func_delete(PzwtFunc*);
    int32_t   pzwt_call(PzwtContext*, const PzwtFunc*, PzwtValue*, size_t, PzwtError*);
-   int32_t   pzwt_call_entry(PzwtContext*, const PzwtInstance*, uint32_t, uint64_t, uint64_t,
-                             PzwtError*);
+   int32_t   pzwt_call_entry(PzwtContext*, const PzwtInstance*, uint32_t, const uint64_t*, size_t,
+                             uint32_t*, PzwtError*);
    uint8_t   pzwt_instance_has_entry(const PzwtInstance*, uint32_t);
    }
 }  // namespace abi
@@ -223,13 +224,31 @@ enum class float_profile : uint32_t { strict = 0, performance = 1 };
 
 // The exports a service is entered through. Each has a fixed signature, which
 // a module that exports it must match exactly or it is not compiled:
-// start (i64), called (i64, i64), serve () and processTransaction (), none
-// returning a value. Numbered as the shim numbers them.
-enum class entry_point : uint32_t { start = 0, called = 1, serve = 2, process_transaction = 3 };
+//
+//    start              (i64)
+//    called             (i64, i64, i64, i32, i32)
+//    serve              (i32, i32)
+//    processTransaction (i32, i32)
+//    recv               (i32, i32)
+//    close              (i32, i32)
+//    psibase_alloc      (i32) -> i32
+//
+// Only psibase_alloc returns a value. Numbered as the shim numbers them.
+enum class entry_point : uint32_t
+{
+   start               = 0,
+   called              = 1,
+   serve               = 2,
+   process_transaction = 3,
+   recv                = 4,
+   close               = 5,
+   alloc               = 6,
+};
 
 inline std::string_view entry_point_name(entry_point which)
 {
-   constexpr std::string_view names[] = {"start", "called", "serve", "processTransaction"};
+   constexpr std::string_view names[] = {"start", "called", "serve",        "processTransaction",
+                                         "recv",  "close",  "psibase_alloc"};
    return names[static_cast<uint32_t>(which)];
 }
 
@@ -794,21 +813,39 @@ class instance {
       return abi::pzwt_instance_has_entry(instance_.get(), static_cast<uint32_t>(which)) != 0;
    }
 
-   // Enters the instance through an entry point: `a` is start's argument, `a`
-   // and `b` are called's, the others take none. Nothing is looked up by name
-   // and no type is examined: the entry points were found, and their
-   // signatures checked, when the module was compiled or loaded. Throws
-   // `error` if the module does not export the entry point.
-   void enter(entry_point which, uint64_t a = 0, uint64_t b = 0)
+   // Enters the instance through an entry point with one argument for each
+   // of its parameters, in order; an i32 parameter takes the low half of its
+   // argument. Nothing is looked up by name and no type is examined: the
+   // entry points were found, and their signatures checked, when the module
+   // was compiled or loaded. Throws `error` if the module does not export the
+   // entry point, or if the arguments are not as many as its parameters.
+   // Returns what the entry point returns: psibase_alloc's pointer, 0 for
+   // the others.
+   uint32_t enter(entry_point which, std::span<const uint64_t> args)
    {
       abi::PzwtError e{};
+      uint32_t       result = 0;
       const auto     status =
-          abi::pzwt_call_entry(state_->active, instance_.get(), static_cast<uint32_t>(which), a, b, &e);
+          abi::pzwt_call_entry(state_->active, instance_.get(), static_cast<uint32_t>(which),
+                               args.data(), args.size(), &result, &e);
       if (status == 3)
          throw error("no callable export named " + std::string(entry_point_name(which)));
+      if (status == 4)
+         throw error("export " + std::string(entry_point_name(which)) +
+                     " does not take the given arguments");
       if (status)
          fail(e);
+      return result;
    }
+   uint32_t enter(entry_point which, std::initializer_list<uint64_t> args)
+   {
+      return enter(which, std::span<const uint64_t>(args.begin(), args.size()));
+   }
+
+   // Calls the instance's psibase_alloc(size): where the instance made room
+   // for `size` bytes. The pointer is the instance's word and is not checked
+   // here: the caller compares the range with the memory before it writes.
+   uint32_t alloc(uint32_t size) { return enter(entry_point::alloc, {uint64_t{size}}); }
 
    // Calls an export by name, checking only its parameters and discarding
    // whatever it returns. For exports that are not entry points.

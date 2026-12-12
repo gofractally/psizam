@@ -419,30 +419,73 @@ pub const PZWT_ENTRY_START: u32 = 0;
 pub const PZWT_ENTRY_CALLED: u32 = 1;
 pub const PZWT_ENTRY_SERVE: u32 = 2;
 pub const PZWT_ENTRY_PROCESS_TRANSACTION: u32 = 3;
-const ENTRY_COUNT: usize = 4;
+pub const PZWT_ENTRY_RECV: u32 = 4;
+pub const PZWT_ENTRY_CLOSE: u32 = 5;
+pub const PZWT_ENTRY_ALLOC: u32 = 6;
+const ENTRY_COUNT: usize = 7;
+/// The most parameters an entry point takes.
+const ENTRY_PARAMS: usize = 5;
 
-/// Name and number of i64 parameters of each entry point, by its number. An
-/// entry point takes only i64 parameters and returns nothing.
-const ENTRIES: [(&str, usize); ENTRY_COUNT] =
-    [("start", 1), ("called", 2), ("serve", 0), ("processTransaction", 0)];
+/// An entry point: its name, its parameters (`true` an i64, `false` an i32)
+/// and whether it returns an i32. One that does not returns nothing.
+struct Entry {
+    name: &'static str,
+    params: &'static [bool],
+    returns: bool,
+}
+
+/// The parameters of an entry point that is handed bytes: where they are in
+/// the instance's memory and how many.
+const BYTES: &[bool] = &[false, false];
+
+/// The entry points, by number:
+///
+/// ```text
+/// start              (i64)
+/// called             (i64, i64, i64, i32, i32)
+/// serve              (i32, i32)
+/// processTransaction (i32, i32)
+/// recv               (i32, i32)
+/// close              (i32, i32)
+/// psibase_alloc      (i32) -> i32
+/// ```
+const ENTRIES: [Entry; ENTRY_COUNT] = [
+    Entry { name: "start", params: &[true], returns: false },
+    Entry { name: "called", params: &[true, true, true, false, false], returns: false },
+    Entry { name: "serve", params: BYTES, returns: false },
+    Entry { name: "processTransaction", params: BYTES, returns: false },
+    Entry { name: "recv", params: BYTES, returns: false },
+    Entry { name: "close", params: BYTES, returns: false },
+    Entry { name: "psibase_alloc", params: &[false], returns: true },
+];
 
 /// Where each entry point is among a module's exports, if the module has it.
 type Entries = [Option<ModuleExport>; ENTRY_COUNT];
+
+/// Whether `types` are exactly `want` (`true` an i64, `false` an i32).
+fn types_are(types: impl ExactSizeIterator<Item = ValType>, want: &[bool]) -> bool {
+    types.len() == want.len()
+        && types.zip(want).all(|(ty, wide)| match ty {
+            ValType::I64 => *wide,
+            ValType::I32 => !*wide,
+            _ => false,
+        })
+}
 
 /// Finds a module's entry points. One that is exported with any other
 /// signature than its own, or that is not a function, is an error: an entry
 /// point is never called with a signature that was not checked here.
 fn entries_of(module: &Module) -> std::result::Result<Entries, String> {
     let mut found: Entries = [None; ENTRY_COUNT];
-    for (slot, (name, params)) in found.iter_mut().zip(ENTRIES) {
+    for (slot, entry) in found.iter_mut().zip(&ENTRIES) {
+        let name = entry.name;
         let Some(ty) = module.get_export(name) else {
             continue;
         };
         let matches = match &ty {
             ExternType::Func(f) => {
-                f.results().len() == 0
-                    && f.params().len() == params
-                    && f.params().all(|param| matches!(param, ValType::I64))
+                let results: &[bool] = if entry.returns { &[false] } else { &[] };
+                types_are(f.params(), entry.params) && types_are(f.results(), results)
             }
             _ => false,
         };
@@ -1228,7 +1271,7 @@ pub unsafe extern "C" fn pzwt_linker_delete(linker: *mut PzwtLinker) {
 /// An instance, where its module's entry points are, and the function of
 /// each entry point that has been entered: resolved from the export's index
 /// the first time, since a function handle belongs to one instance.
-pub struct PzwtInstance(Instance, Entries, std::cell::Cell<[Option<Func>; ENTRY_COUNT]>);
+pub struct PzwtInstance(Instance, Entries, [std::cell::Cell<Option<Func>>; ENTRY_COUNT]);
 
 /// Instantiates `module` in the store behind `context`. Data and element
 /// segments are applied; a start function, if the module has one, runs.
@@ -1254,7 +1297,7 @@ pub unsafe extern "C" fn pzwt_instantiate(
             Box::into_raw(Box::new(PzwtInstance(
                 instance,
                 (*module).1,
-                std::cell::Cell::new([None; ENTRY_COUNT]),
+                std::array::from_fn(|_| std::cell::Cell::new(None)),
             )))
         }
         Err(e) => {
@@ -1359,26 +1402,33 @@ unsafe fn finish_call(
 /// entry point. Nothing ran.
 pub const PZWT_NO_ENTRY: i32 = 3;
 
+/// The status `pzwt_call_entry` returns when it is not given one argument for
+/// each parameter of the entry point. Nothing ran.
+pub const PZWT_ENTRY_ARGUMENTS: i32 = 4;
+
 /// Enters `instance` through entry point number `entry` (`PZWT_ENTRY_*`) with
-/// that entry point's arguments: `a` for `start`; `a` and `b` for `called`;
-/// neither is read for the others. No type is examined: the signature was
-/// checked when the module was compiled or loaded.
+/// `args`, one for each of its parameters in order; an i32 parameter takes
+/// the low half of its argument. What the entry point returns goes to
+/// `result` unless that is null: `psibase_alloc`'s i32, 0 for the others. No
+/// type is examined: the signature was checked when the module was compiled
+/// or loaded.
 #[no_mangle]
 pub unsafe extern "C" fn pzwt_call_entry(
     context: *mut PzwtContext,
     instance: *const PzwtInstance,
     entry: u32,
-    a: u64,
-    b: u64,
+    args: *const u64,
+    args_len: usize,
+    result: *mut u32,
     error: *mut PzwtError,
 ) -> i32 {
     let cx = &mut (*context).0;
     let instance = &*instance;
-    if entry as usize >= ENTRY_COUNT {
+    let Some(shape) = ENTRIES.get(entry as usize) else {
         return PZWT_NO_ENTRY;
-    }
-    let mut funcs = instance.2.get();
-    let func = match funcs[entry as usize] {
+    };
+    let resolved = &instance.2[entry as usize];
+    let func = match resolved.get() {
         Some(func) => func,
         None => {
             let Some(export) = instance.1[entry as usize].as_ref() else {
@@ -1387,22 +1437,35 @@ pub unsafe extern "C" fn pzwt_call_entry(
             let Some(Extern::Func(func)) = instance.0.get_module_export(&mut *cx, export) else {
                 return PZWT_NO_ENTRY;
             };
-            funcs[entry as usize] = Some(func);
-            instance.2.set(funcs);
+            resolved.set(Some(func));
             func
         }
     };
+    if args_len != shape.params.len() {
+        return PZWT_ENTRY_ARGUMENTS;
+    }
     let native_stack = cx.data().native_stack;
     cx.data_mut().failure_backtrace.clear();
-    // The arguments go straight into the two slots the call reads; an entry
-    // point returns nothing. This is wasmtime's cheapest way into wasm: its
-    // statically typed call measured nearly twice as slow.
+    // The arguments go straight into the slots the call reads; the one
+    // result, if any, comes back in the first. This is wasmtime's cheapest
+    // way into wasm: its statically typed call measured nearly twice as slow.
+    let mut values = [ValRaw::i64(0); ENTRY_PARAMS];
+    for (i, wide) in shape.params.iter().enumerate() {
+        let arg = *args.add(i);
+        values[i] = if *wide { ValRaw::i64(arg as i64) } else { ValRaw::i32(arg as u32 as i32) };
+    }
     // SAFETY: `entries_of` checked this export against exactly this signature,
-    // which reads no more than two i64 slots and writes none.
-    let mut values = [ValRaw::i64(a as i64), ValRaw::i64(b as i64)];
+    // which reads its parameters from the first slots and writes at most one
+    // result to the first.
     let outcome = on_native_stack(native_stack, || {
-        func.call_unchecked(&mut *cx, std::ptr::slice_from_raw_parts_mut(values.as_mut_ptr(), 2))
+        func.call_unchecked(
+            &mut *cx,
+            std::ptr::slice_from_raw_parts_mut(values.as_mut_ptr(), ENTRY_PARAMS),
+        )
     });
+    if !result.is_null() {
+        *result = if outcome.is_ok() && shape.returns { values[0].get_i32() as u32 } else { 0 };
+    }
     finish_call(cx, outcome, error)
 }
 
