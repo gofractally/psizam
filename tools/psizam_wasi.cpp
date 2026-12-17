@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,7 +27,7 @@ struct wasi_runtime_options {
 
 int main(int argc, char** argv) {
    if (argc < 2) {
-      std::cerr << "Usage: psizam-wasi [--memory16] [--dir=guest:host ...] [--backend=interpreter|jit|jit2|llvm] [--max-call-depth=N] <module.wasm> [args...]\n";
+      std::cerr << "Usage: psizam-wasi [--memory16] [--dir=guest:host ...] [--backend=interpreter|jit|jit2|llvm] [--max-call-depth=N] [--env-clear] [--env NAME=VALUE ...] [--argv0 NAME] <module.wasm> [args...]\n";
       return 1;
    }
 
@@ -36,6 +37,27 @@ int main(int argc, char** argv) {
    std::string wasm_file;
    std::vector<std::pair<std::string, std::string>> dirs;
    std::vector<std::string> wasm_args;
+   // What the module is given beside its arguments. Without an option it is
+   // the environment of this process and, as argv[0], the path the module
+   // was read from: both are the host's, and a module whose output is meant
+   // to depend on its inputs alone should see neither.
+   bool env_clear = false;
+   std::vector<std::string> env_set;
+   std::optional<std::string> argv0;
+
+   // An option that takes a value: --name=VALUE, or --name VALUE.
+   auto value_of = [&](const std::string& arg, std::string_view name, int& i) -> std::optional<std::string> {
+      if (arg == name) {
+         if (i + 1 >= argc) {
+            std::cerr << "Error: " << name << " needs a value\n";
+            std::exit(1);
+         }
+         return std::string(argv[++i]);
+      }
+      if (arg.size() > name.size() && arg.starts_with(name) && arg[name.size()] == '=')
+         return arg.substr(name.size() + 1);
+      return std::nullopt;
+   };
 
    // Parse options
    int i = 1;
@@ -59,6 +81,17 @@ int main(int argc, char** argv) {
             std::cerr << "Error: --max-call-depth must be a positive 32-bit integer\n";
             return 1;
          }
+      } else if (arg == "--env-clear") {
+         env_clear = true;
+      } else if (auto value = value_of(arg, "--env", i)) {
+         auto equals = value->find('=');
+         if (equals == std::string::npos || equals == 0) {
+            std::cerr << "Error: --env takes NAME=VALUE\n";
+            return 1;
+         }
+         env_set.push_back(std::move(*value));
+      } else if (auto value = value_of(arg, "--argv0", i)) {
+         argv0 = std::move(*value);
       } else if (arg == "--") {
          i++;
          break;
@@ -77,8 +110,8 @@ int main(int argc, char** argv) {
 
    wasm_file = argv[i++];
 
-   // Collect wasm args (argv[0] = wasm filename)
-   wasm_args.push_back(wasm_file);
+   // Collect wasm args (argv[0] = wasm filename, or the name --argv0 gives)
+   wasm_args.push_back(argv0 ? *argv0 : wasm_file);
    for (; i < argc; i++)
       wasm_args.push_back(argv[i]);
 
@@ -97,10 +130,25 @@ int main(int argc, char** argv) {
    wasi.psizam_memory16 = is_memory16_profile(read_execution_profile(code));
    wasi.args = std::move(wasm_args);
 
-   // Pass through host environment
-   if (environ) {
+   // The host's environment unless --env-clear, then every --env in the
+   // order given. A name that is set again takes the place of the earlier
+   // value, where that stood.
+   if (environ && !env_clear) {
       for (char** e = environ; *e; e++)
          wasi.env.push_back(*e);
+   }
+   for (auto& entry : env_set) {
+      std::string_view name = std::string_view(entry).substr(0, entry.find('=') + 1);
+      bool            replaced = false;
+      for (auto& existing : wasi.env) {
+         if (std::string_view(existing).starts_with(name)) {
+            existing = entry;
+            replaced = true;
+            break;
+         }
+      }
+      if (!replaced)
+         wasi.env.push_back(entry);
    }
 
    // Add preopened directories
