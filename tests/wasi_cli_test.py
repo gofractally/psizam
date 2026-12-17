@@ -1,23 +1,24 @@
-"""What psizam-wasi gives a module: its arguments and its environment."""
+"""What psizam-wasi gives a module: its arguments, its environment, its call depth."""
 import argparse
 import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--wasi", required=True)
 parser.add_argument("--wasm", required=True)
+parser.add_argument("--depth-wasm", required=True)
 args = parser.parse_args()
 
 HOST = {"PSIZAM_HOST_A": "a", "PSIZAM_HOST_B": "b"}
 
 
-def run(options, module_arguments=(), success=True):
-    command = [args.wasi, *options, args.wasm, *module_arguments]
+def run(options, module_arguments=(), success=True, wasm=None):
+    command = [args.wasi, *options, wasm or args.wasm, *module_arguments]
     result = subprocess.run(command, capture_output=True, env=HOST, timeout=90)
     print(" ".join(command), "=>", result.returncode, flush=True)
     print((result.stdout + result.stderr).decode(errors="replace"), flush=True)
     assert (result.returncode == 0) == success, result.stderr
-    if not success:
-        return None, None
+    if not success or wasm:
+        return result.stdout, result.stderr
     argv, _, environment = result.stdout.partition(b"\n")
 
     def strings(text):
@@ -66,4 +67,16 @@ for backend in ["interpreter", "jit", "jit2"]:
     run(b + ["--env", "=x"], success=False)
     run(b + ["--env", "NOVALUE"], success=False)
     run(b + ["--env=NOVALUE"], success=False)
+
+    # --max-call-depth: the module calls itself 400 deep. The default (251)
+    # and 300 stop it with a stack overflow and nothing written; 1000 lets it
+    # finish. What is not a positive number is refused.
+    deep = args.depth_wasm
+    for options in ([], ["--max-call-depth=300"]):
+        out, err = run(b + options, success=False, wasm=deep)
+        assert out == b"" and b"stack overflow" in err, (out, err)
+    assert run(b + ["--max-call-depth=1000"], wasm=deep)[0] == b"deep\n"
+    for bad in ("0", "", "x", "12x", "-1", "4294967296"):
+        out, err = run(b + ["--max-call-depth=" + bad], success=False, wasm=deep)
+        assert b"--max-call-depth must be" in err, err
 print("ok")

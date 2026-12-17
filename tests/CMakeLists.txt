@@ -902,15 +902,21 @@ add_test(NAME memory16_cli
       --wasm "${CMAKE_CURRENT_BINARY_DIR}/memory16-cli.wasm" ${_memory16_cli_llvm})
 set_tests_properties(memory16_cli PROPERTIES TIMEOUT 300 LABELS "execution;memory16;cli")
 
-# What the runner gives a module: --argv0, --env-clear, --env.
+# What the runner gives a module: --argv0, --env-clear, --env, --max-call-depth.
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/wasi-cli.wasm"
    COMMAND "${PSIZAM_WAT2WASM}" "${CMAKE_CURRENT_SOURCE_DIR}/wasi_cli.wat"
       -o "${CMAKE_CURRENT_BINARY_DIR}/wasi-cli.wasm"
    DEPENDS wasi_cli.wat VERBATIM)
-add_custom_target(psizam_wasi_cli_fixture ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/wasi-cli.wasm")
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/wasi-depth.wasm"
+   COMMAND "${PSIZAM_WAT2WASM}" "${CMAKE_CURRENT_SOURCE_DIR}/wasi_depth.wat"
+      -o "${CMAKE_CURRENT_BINARY_DIR}/wasi-depth.wasm"
+   DEPENDS wasi_depth.wat VERBATIM)
+add_custom_target(psizam_wasi_cli_fixture ALL DEPENDS
+   "${CMAKE_CURRENT_BINARY_DIR}/wasi-cli.wasm" "${CMAKE_CURRENT_BINARY_DIR}/wasi-depth.wasm")
 add_test(NAME wasi_cli
    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/wasi_cli_test.py"
-      --wasi "$<TARGET_FILE:psizam-wasi>" --wasm "${CMAKE_CURRENT_BINARY_DIR}/wasi-cli.wasm")
+      --wasi "$<TARGET_FILE:psizam-wasi>" --wasm "${CMAKE_CURRENT_BINARY_DIR}/wasi-cli.wasm"
+      --depth-wasm "${CMAKE_CURRENT_BINARY_DIR}/wasi-depth.wasm")
 set_tests_properties(wasi_cli PROPERTIES TIMEOUT 120 LABELS "execution;wasi;cli")
 
 # Binary marker emission is independent of the deferred Rust p16 toolchain.
