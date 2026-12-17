@@ -1,10 +1,12 @@
 #include <psizam/backend.hpp>
 #include <psizam/detail/wasi_host.hpp>
 
+#include <charconv>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef __APPLE__
@@ -15,14 +17,22 @@
 using namespace psizam;
 using namespace psizam::detail;
 
+// The engine takes its limit of nested calls from the options type. 251 is
+// the default it has without one; a compiler that runs as a module (clang)
+// needs more for all but the smallest source file.
+struct wasi_runtime_options {
+   uint32_t max_call_depth = 251;
+};
+
 int main(int argc, char** argv) {
    if (argc < 2) {
-      std::cerr << "Usage: psizam-wasi [--memory16] [--dir=guest:host ...] [--backend=interpreter|jit|jit2|llvm] <module.wasm> [args...]\n";
+      std::cerr << "Usage: psizam-wasi [--memory16] [--dir=guest:host ...] [--backend=interpreter|jit|jit2|llvm] [--max-call-depth=N] <module.wasm> [args...]\n";
       return 1;
    }
 
    std::string backend_str = "interpreter";
    bool memory16 = false;
+   wasi_runtime_options options;
    std::string wasm_file;
    std::vector<std::pair<std::string, std::string>> dirs;
    std::vector<std::string> wasm_args;
@@ -42,6 +52,13 @@ int main(int argc, char** argv) {
             dirs.push_back({val, val});
       } else if (arg.starts_with("--backend=")) {
          backend_str = arg.substr(10);
+      } else if (arg.starts_with("--max-call-depth=")) {
+         auto value = std::string_view(arg).substr(17);
+         auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), options.max_call_depth);
+         if (error != std::errc{} || end != value.data() + value.size() || options.max_call_depth == 0) {
+            std::cerr << "Error: --max-call-depth must be a positive 32-bit integer\n";
+            return 1;
+         }
       } else if (arg == "--") {
          i++;
          break;
@@ -99,21 +116,21 @@ int main(int argc, char** argv) {
 
    try {
       if (backend_str == "interpreter") {
-         using backend_t = backend<std::nullptr_t, interpreter>;
-         backend_t bkend(code, std::move(table), &wasi, &wa);
+         using backend_t = backend<std::nullptr_t, interpreter, wasi_runtime_options>;
+         backend_t bkend(code, std::move(table), &wasi, &wa, options);
          bkend.call(&wasi, "_start");
       } else if (backend_str == "jit") {
-         using backend_t = backend<std::nullptr_t, jit>;
-         backend_t bkend(code, std::move(table), &wasi, &wa);
+         using backend_t = backend<std::nullptr_t, jit, wasi_runtime_options>;
+         backend_t bkend(code, std::move(table), &wasi, &wa, options);
          bkend.call(&wasi, "_start");
       } else if (backend_str == "jit2") {
-         using backend_t = backend<std::nullptr_t, jit2>;
-         backend_t bkend(code, std::move(table), &wasi, &wa);
+         using backend_t = backend<std::nullptr_t, jit2, wasi_runtime_options>;
+         backend_t bkend(code, std::move(table), &wasi, &wa, options);
          bkend.call(&wasi, "_start");
 #ifdef PSIZAM_ENABLE_LLVM_BACKEND
       } else if (backend_str == "llvm") {
-         using backend_t = backend<std::nullptr_t, jit_llvm>;
-         backend_t bkend(code, std::move(table), &wasi, &wa);
+         using backend_t = backend<std::nullptr_t, jit_llvm, wasi_runtime_options>;
+         backend_t bkend(code, std::move(table), &wasi, &wa, options);
          bkend.call(&wasi, "_start");
 #endif
       } else {
