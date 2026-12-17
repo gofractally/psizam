@@ -1,4 +1,5 @@
-"""What psizam-wasi gives a module: its arguments, its environment, its call depth."""
+"""What psizam-wasi gives a module: its arguments, its environment, its call depth,
+and with --psibase-abort one function beside WASI's."""
 import argparse
 import subprocess
 
@@ -6,6 +7,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--wasi", required=True)
 parser.add_argument("--wasm", required=True)
 parser.add_argument("--depth-wasm", required=True)
+parser.add_argument("--abort-wasm", required=True)
 args = parser.parse_args()
 
 HOST = {"PSIZAM_HOST_A": "a", "PSIZAM_HOST_B": "b"}
@@ -79,4 +81,28 @@ for backend in ["interpreter", "jit", "jit2"]:
     for bad in ("0", "", "x", "12x", "-1", "4294967296"):
         out, err = run(b + ["--max-call-depth=" + bad], success=False, wasm=deep)
         assert b"--max-call-depth must be" in err, err
+
+    # --psibase-abort: psibase.abortMessage(pointer, length). The module writes
+    # "before", then aborts: the message is on stderr, the exit code is 1 and
+    # nothing after the call ran. A module that imports the function and does
+    # not call it runs to its end.
+    aborting = args.abort_wasm
+    command = [args.wasi, *b, "--psibase-abort", aborting]
+    result = subprocess.run(command, capture_output=True, env=HOST, timeout=90)
+    print(" ".join(command), "=>", result.returncode, result.stdout, result.stderr, flush=True)
+    assert result.returncode == 1, result.returncode
+    assert result.stdout == b"before\n", result.stdout
+    assert result.stderr == b"the service said no\n", result.stderr
+    assert run(b + ["--psibase-abort"], ["x"], wasm=aborting)[0] == b"fine\n"
+    # A message that is not in the module's memory: the engine's error, not
+    # the tool's exit code 1 with garbage, and not a crash of the tool.
+    result = subprocess.run(command + ["x", "y"], capture_output=True, env=HOST, timeout=90)
+    print(" ".join(command), "x y =>", result.returncode, result.stdout, result.stderr, flush=True)
+    assert result.returncode == 1 and result.stdout == b"before\n", (result.returncode, result.stdout)
+    assert b"psizam error" in result.stderr and b"after" not in result.stdout, result.stderr
+    # Without the option the tool has WASI only: the module is refused before
+    # it runs, also when it would not have called the function.
+    for arguments in ([], ["x"]):
+        out, err = run(b, arguments, success=False, wasm=aborting)
+        assert out == b"" and b"no mapping for imported function abortMessage" in err, (out, err)
 print("ok")

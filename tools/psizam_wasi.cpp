@@ -25,9 +25,64 @@ struct wasi_runtime_options {
    uint32_t max_call_depth = 251;
 };
 
+// --psibase-abort: one host function beside WASI's, for a psibase program
+// that is otherwise a plain WASI command (a service's schema generator):
+//    psibase.abortMessage(pointer, length)   does not return
+// The message goes to stderr with a newline and the tool exits with 1.
+// Without the option the table holds WASI only, and a module that imports
+// the function is refused as before.
+struct psibase_host : wasi_host {
+   void abort_message(uint32_t pointer, uint32_t length) {
+      // (a copy first: a pointer outside the memory ends in the engine's
+      // own error, as it does for a WASI function, with nothing written)
+      std::string message(mem<char>(pointer, length), length);
+      std::cerr << message << std::endl;
+      exit_code = 1;
+      throw wasi_exit_exception{1};
+   }
+};
+
+template <auto Func, bool Memory16 = false>
+native_value psibase_trampoline(void* host, native_value* args, char* memory) {
+   using args_t = flatten_parameters_t<AUTO_PARAM_WORKAROUND(Func)>;
+   using ret_t  = return_type_t<AUTO_PARAM_WORKAROUND(Func)>;
+   auto* self   = static_cast<psibase_host*>(static_cast<wasi_host*>(host));
+   self->memory = memory;
+   return fast_trampoline_fwd_impl<Func, psibase_host, ret_t, args_t, Memory16>(
+      self, args, memory, std::make_index_sequence<std::tuple_size_v<args_t>>{});
+}
+
+template <auto Func, bool Memory16 = false>
+native_value psibase_trampoline_rev(void* host, native_value* args, char* memory) {
+   using args_t = flatten_parameters_t<AUTO_PARAM_WORKAROUND(Func)>;
+   using ret_t  = return_type_t<AUTO_PARAM_WORKAROUND(Func)>;
+   auto* self   = static_cast<psibase_host*>(static_cast<wasi_host*>(host));
+   self->memory = memory;
+   return fast_trampoline_rev_impl<Func, psibase_host, ret_t, args_t, Memory16>(
+      self, args, memory, std::make_index_sequence<std::tuple_size_v<args_t>>{});
+}
+
+void register_psibase_abort(host_function_table& table) {
+   constexpr auto Func = &psibase_host::abort_message;
+   using args_t = flatten_parameters_t<AUTO_PARAM_WORKAROUND(Func)>;
+   using ret_t  = return_type_t<AUTO_PARAM_WORKAROUND(Func)>;
+   using TC     = psizam::type_converter<psibase_host>;
+
+   host_function_table::entry e;
+   e.module_name    = "psibase";
+   e.func_name      = "abortMessage";
+   e.signature      = function_types_provider<TC, ret_t, args_t>(
+      std::make_index_sequence<std::tuple_size_v<args_t>>{});
+   e.trampoline     = &psibase_trampoline<Func>;
+   e.rev_trampoline = &psibase_trampoline_rev<Func>;
+   e.memory16_trampoline     = &memory16_host_call<&psibase_trampoline<Func, true>, void>;
+   e.memory16_rev_trampoline = &memory16_host_call<&psibase_trampoline_rev<Func, true>, void>;
+   table.add_entry(std::move(e));
+}
+
 int main(int argc, char** argv) {
    if (argc < 2) {
-      std::cerr << "Usage: psizam-wasi [--memory16] [--dir=guest:host ...] [--backend=interpreter|jit|jit2|llvm] [--max-call-depth=N] [--env-clear] [--env NAME=VALUE ...] [--argv0 NAME] <module.wasm> [args...]\n";
+      std::cerr << "Usage: psizam-wasi [--memory16] [--dir=guest:host ...] [--backend=interpreter|jit|jit2|llvm] [--max-call-depth=N] [--env-clear] [--env NAME=VALUE ...] [--argv0 NAME] [--psibase-abort] <module.wasm> [args...]\n";
       return 1;
    }
 
@@ -44,6 +99,7 @@ int main(int argc, char** argv) {
    bool env_clear = false;
    std::vector<std::string> env_set;
    std::optional<std::string> argv0;
+   bool psibase_abort = false;
 
    // An option that takes a value: --name=VALUE, or --name VALUE.
    auto value_of = [&](const std::string& arg, std::string_view name, int& i) -> std::optional<std::string> {
@@ -83,6 +139,8 @@ int main(int argc, char** argv) {
          }
       } else if (arg == "--env-clear") {
          env_clear = true;
+      } else if (arg == "--psibase-abort") {
+         psibase_abort = true;
       } else if (auto value = value_of(arg, "--env", i)) {
          auto equals = value->find('=');
          if (equals == std::string::npos || equals == 0) {
@@ -125,8 +183,10 @@ int main(int argc, char** argv) {
    if (memory16 && !read_execution_profile(code))
       append_execution_profile(code, memory16_p32_v1);
 
-   // Set up WASI host
-   wasi_host wasi;
+   // Set up WASI host (the object also holds the one function of
+   // --psibase-abort; every WASI function sees it as the wasi_host it is)
+   psibase_host host;
+   wasi_host&   wasi = host;
    wasi.psizam_memory16 = is_memory16_profile(read_execution_profile(code));
    wasi.args = std::move(wasm_args);
 
@@ -158,6 +218,8 @@ int main(int argc, char** argv) {
    // Set up host function table with WASI functions
    host_function_table table;
    register_wasi(table);
+   if (psibase_abort)
+      register_psibase_abort(table);
 
    // Allocator for wasm linear memory
    wasm_allocator wa;
