@@ -6,7 +6,9 @@
 // Register conventions (AAPCS64):
 //   X0, X1    = temporaries (spill loads, like rax/rcx on x86)
 //   X2-X15    = caller-saved, available for register allocation (14 regs)
-//   X16       = scratch for large immediates
+//   X16       = scratch for large immediates, and the address of a global
+//   X17       = short-lived scratch; takes the large immediate of an add or
+//               subtract whose source register is X16
 //   X19       = context pointer (callee-saved)
 //   X20       = linear memory base (callee-saved)
 //   X21       = call depth counter (callee-saved)
@@ -508,6 +510,15 @@ namespace psizam::detail {
             reinterpret_cast<uintptr_t>(_code_segment_base));
       }
 
+      // The register an add or subtract loads its immediate into when the
+      // immediate fits neither immediate form: X16, unless X16 is the source
+      // register, which the immediate must not replace before it is read.
+      // Global access is such a caller: it holds the base of the globals in X16
+      // and adds the global's offset to it there, and from index 86 on the
+      // offset no longer fits (psizam#10). X17 never holds a value from one IR
+      // instruction to the next, so it is free at every caller.
+      static constexpr uint32_t imm_scratch(uint32_t rn) { return rn == X16 ? X17 : X16; }
+
       // ADD Xd, Xn, #imm (unsigned)
       void emit_add_imm(uint32_t rd, uint32_t rn, uint32_t imm) {
          if (imm <= 4095) {
@@ -515,8 +526,9 @@ namespace psizam::detail {
          } else if ((imm & 0xFFF) == 0 && (imm >> 12) <= 4095) {
             emit32(0x91400000 | ((imm >> 12) << 10) | (rn << 5) | rd);
          } else {
-            emit_mov_imm64(X16, imm);
-            emit32(0x8B306000 | (rn << 5) | rd); // ADD Xd, Xn, X16, UXTX (supports SP)
+            const uint32_t rm = imm_scratch(rn);
+            emit_mov_imm64(rm, imm);
+            emit32(0x8B206000 | (rm << 16) | (rn << 5) | rd); // ADD Xd, Xn, Xm, UXTX (supports SP)
          }
       }
 
@@ -527,8 +539,9 @@ namespace psizam::detail {
          } else if ((imm & 0xFFF) == 0 && (imm >> 12) <= 4095) {
             emit32(0xD1400000 | ((imm >> 12) << 10) | (rn << 5) | rd);
          } else {
-            emit_mov_imm64(X16, imm);
-            emit32(0xCB306000 | (rn << 5) | rd); // SUB Xd, Xn, X16, UXTX
+            const uint32_t rm = imm_scratch(rn);
+            emit_mov_imm64(rm, imm);
+            emit32(0xCB206000 | (rm << 16) | (rn << 5) | rd); // SUB Xd, Xn, Xm, UXTX
          }
       }
 

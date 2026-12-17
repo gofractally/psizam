@@ -31,6 +31,10 @@ namespace unity_globals_memory_tests {
 #include "globals_memory_tests.cpp"
 }
 
+namespace unity_global_index_tests {
+#include "global_index_tests.cpp"
+}
+
 namespace unity_call_indirect_tests {
 #include "call_indirect_tests.cpp"
 }
