@@ -15,6 +15,7 @@
 #include <psizam/utils.hpp>
 
 #include <cassert>
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -42,11 +43,11 @@ namespace psizam::detail {
          std::uint64_t total = 0;
          for(auto [line, count] : data()) {
             if(*count != 0) {
-               printf("%d %lu\n", line, *count);
+               printf("%d %" PRIu64 "\n", line, *count);
             }
             total += *count;
          }
-         printf("total: %lu\n", total);
+         printf("total: %" PRIu64 "\n", total);
       }
    };
 
