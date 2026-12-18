@@ -10,6 +10,7 @@
 #include <psizam/debug/binary_stream.hpp>
 #include <psizam/debug/binary_stream.hpp>
 
+#include <cinttypes>
 #include <mutex>
 
 #include <cxxabi.h>
@@ -866,7 +867,7 @@ namespace psizam::debug
             continue;
 
          if (show_generated_lines)
-            fprintf(stderr, "%016lx-%016lx %s:%d\n", range->first + print_addr_adj,
+            fprintf(stderr, "%016" PRIx64 "-%016" PRIx64 " %s:%d\n", range->first + print_addr_adj,
                     range->second + print_addr_adj, info.files[loc.file_index].c_str(), loc.line);
          if (range->first != address)
          {
