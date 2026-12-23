@@ -19,6 +19,10 @@ set(_shim_env "CARGO_TARGET_DIR=${_shim_target}")
 if(PSIZAM_WASMTIME_BUILD_ID)
    list(APPEND _shim_env "PSIZAM_WASMTIME_BUILD_ID=${PSIZAM_WASMTIME_BUILD_ID}")
 endif()
+# The shim's own warnings, not its git and registry dependencies'.
+if(CMAKE_COMPILE_WARNING_AS_ERROR)
+   list(APPEND _shim_env "CARGO_BUILD_WARNINGS=deny")
+endif()
 
 add_custom_command(
    OUTPUT "${_shim_library}"
