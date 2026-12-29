@@ -80,6 +80,30 @@ pub struct PzwtConfig {
     /// the code, the artifacts and the cost are those of an engine that
     /// never heard of fuel.
     pub fuel: u8,
+    /// With `fuel`: the entries of wasmtime's table of costs that are to be
+    /// other than wasmtime's own, `operator_costs_len` of them. An entry is
+    /// named as wasmtime names it: an operator (`I32Load`, `MemoryFill`: what
+    /// one execution of it counts) or a cost by size (`memory_fill_per_byte`:
+    /// what each byte, element or page counts besides).
+    /// `pzwt_engine_operator_costs` lists every name there is. Every entry
+    /// not given keeps wasmtime's own cost. With none given (null and zero)
+    /// the engine counts by wasmtime's own table and is the engine it was
+    /// before there was this member. An engine given entries is another
+    /// engine, also where each is given the cost it had: its artifacts load
+    /// only into an engine given the same table. Entries without `fuel`, a
+    /// name wasmtime does not have and a name given twice fail the engine's
+    /// creation.
+    pub operator_costs: *const PzwtOperatorCost,
+    pub operator_costs_len: usize,
+}
+
+/// One entry of a table of costs (`PzwtConfig::operator_costs`).
+#[repr(C)]
+pub struct PzwtOperatorCost {
+    /// wasmtime's name for the entry; `name_len` bytes, not NUL-terminated.
+    pub name: *const u8,
+    pub name_len: usize,
+    pub cost: u8,
 }
 
 pub const PZWT_OK: i32 = 0;
@@ -230,6 +254,97 @@ pub struct PzwtEngine {
     epoch_interruption: bool,
     native_stack: usize,
     fuel: bool,
+    /// The table the engine counts by, where the embedder gave entries of
+    /// one (`PzwtConfig::operator_costs`); otherwise it is wasmtime's own.
+    operator_cost: Option<OperatorCost>,
+}
+
+// The entries of wasmtime's table of costs, by wasmtime's names for them.
+// The operators are those of the wasmparser this crate and wasmtime share
+// (Cargo.toml pins both to one version), which is also what wasmtime makes
+// its table from. Each list below takes the table apart member by member
+// with nothing left over, so a table with a member more or a member less
+// than these lists does not compile.
+macro_rules! operator_cost_entries {
+    ($(@$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*) )*) => {
+        /// The entry of the operator wasmtime names `name`.
+        fn operator_cost_entry<'a>(cost: &'a mut OperatorCost, name: &str) -> Option<&'a mut u8> {
+            match name {
+                $( stringify!($op) => Some(&mut cost.$op), )*
+                _ => None,
+            }
+        }
+
+        /// Every operator's entry, in wasmtime's order.
+        fn each_operator_cost(cost: &OperatorCost, mut visit: impl FnMut(&str, u8)) {
+            let OperatorCost { $( $op: _, )* variable: _ } = cost;
+            $( visit(stringify!($op), cost.$op); )*
+        }
+    };
+}
+wasmparser::for_each_operator!(operator_cost_entries);
+
+macro_rules! variable_cost_entries {
+    ($($entry:ident)*) => {
+        /// The entry of the cost by size wasmtime names `name`.
+        fn variable_cost_entry<'a>(
+            cost: &'a mut VariableOperatorCost,
+            name: &str,
+        ) -> Option<&'a mut u8> {
+            let VariableOperatorCost { $( $entry, )* } = cost;
+            match name {
+                $( stringify!($entry) => Some($entry), )*
+                _ => None,
+            }
+        }
+
+        /// Every cost by size, in wasmtime's order.
+        fn each_variable_cost(cost: &VariableOperatorCost, mut visit: impl FnMut(&str, u8)) {
+            let VariableOperatorCost { $( $entry, )* } = cost;
+            $( visit(stringify!($entry), *$entry); )*
+        }
+    };
+}
+variable_cost_entries!(
+    memory_copy_per_byte memory_fill_per_byte memory_init_per_byte memory_grow_per_page
+    table_copy_per_element table_fill_per_element table_init_per_element table_grow_per_element
+    array_copy_per_element array_fill_per_element array_new_data_per_element
+    array_init_data_per_element array_new_elem_per_element array_init_elem_per_element
+    array_new_default_per_element array_new_per_element
+);
+
+/// The table `config` asks for: wasmtime's own with the entries given set,
+/// or none where no entry is given.
+unsafe fn operator_cost_of(config: &PzwtConfig) -> Result<Option<OperatorCost>, String> {
+    if config.operator_costs_len == 0 {
+        return Ok(None);
+    }
+    if config.fuel == 0 {
+        return Err("operator costs need fuel".into());
+    }
+    if config.operator_costs.is_null() {
+        return Err("operator costs are missing".into());
+    }
+    let entries = std::slice::from_raw_parts(config.operator_costs, config.operator_costs_len);
+    let mut cost = OperatorCost::new();
+    let mut given = std::collections::HashSet::new();
+    for entry in entries {
+        if entry.name.is_null() {
+            return Err("an operator cost has no name".into());
+        }
+        let name = std::slice::from_raw_parts(entry.name, entry.name_len);
+        let unknown = || format!("unknown operator cost: {}", String::from_utf8_lossy(name));
+        let name = std::str::from_utf8(name).map_err(|_| unknown())?;
+        if !given.insert(name) {
+            return Err(format!("operator cost given twice: {name}"));
+        }
+        let slot = match operator_cost_entry(&mut cost, name) {
+            Some(slot) => slot,
+            None => variable_cost_entry(&mut cost.variable, name).ok_or_else(unknown)?,
+        };
+        *slot = entry.cost;
+    }
+    Ok(Some(cost))
 }
 
 /// Runs `f` with every signal blocked on this thread, so that a thread `f`
@@ -290,6 +405,13 @@ pub unsafe extern "C" fn pzwt_engine_new(
         return std::ptr::null_mut();
     } else {
         None
+    };
+    let operator_cost = match operator_cost_of(config) {
+        Ok(cost) => cost,
+        Err(message) => {
+            set_error(error, PZWT_ERROR, 0, message);
+            return std::ptr::null_mut();
+        }
     };
     let has = |bit: u32| config.features & bit != 0;
     let mut c = Config::new();
@@ -374,6 +496,11 @@ pub unsafe extern "C" fn pzwt_engine_new(
     c.epoch_interruption(config.epoch_interruption != 0);
     // (false is wasmtime's default: stated, as everything here is)
     c.consume_fuel(config.fuel != 0);
+    // Only where the embedder gave entries: with none this engine is not
+    // told a table at all, and is the engine it always was.
+    if let Some(cost) = &operator_cost {
+        c.operator_cost(cost.clone());
+    }
     if config.max_wasm_stack != 0 {
         // wasmtime requires its async stack size, which this engine never
         // uses, to be at least the wasm stack limit.
@@ -387,12 +514,51 @@ pub unsafe extern "C" fn pzwt_engine_new(
             epoch_interruption: config.epoch_interruption != 0,
             native_stack: config.native_stack as usize,
             fuel: config.fuel != 0,
+            operator_cost,
         })),
         Err(e) => {
             report(error, &e);
             std::ptr::null_mut()
         }
     }
+}
+
+/// Receives one entry of a table of costs: the name wasmtime gives it
+/// (`name_len` bytes, not NUL-terminated, valid during the call), whether it
+/// is a cost by size (nonzero) or an operator's, and the cost.
+pub type PzwtOperatorCostSink = unsafe extern "C" fn(
+    user: *mut c_void,
+    name: *const u8,
+    name_len: usize,
+    by_size: u8,
+    cost: u8,
+);
+
+/// Hands `sink` every entry of the table of costs `engine` counts by, in
+/// wasmtime's order: each operator, then each cost by size. These are all
+/// the names `PzwtConfig::operator_costs` takes. Returns zero, and hands over
+/// nothing, on an engine that counts no fuel (`PzwtConfig::fuel`).
+#[no_mangle]
+pub unsafe extern "C" fn pzwt_engine_operator_costs(
+    engine: *const PzwtEngine,
+    sink: PzwtOperatorCostSink,
+    user: *mut c_void,
+) -> u8 {
+    let engine = &*engine;
+    if !engine.fuel {
+        return 0;
+    }
+    let own;
+    let cost = match &engine.operator_cost {
+        Some(cost) => cost,
+        None => {
+            own = OperatorCost::new();
+            &own
+        }
+    };
+    each_operator_cost(cost, |name, cost| sink(user, name.as_ptr(), name.len(), 0, cost));
+    each_variable_cost(&cost.variable, |name, cost| sink(user, name.as_ptr(), name.len(), 1, cost));
+    1
 }
 
 #[no_mangle]
@@ -671,6 +837,22 @@ pub unsafe extern "C" fn pzwt_module_deserialize(
             std::ptr::null_mut()
         }
     }
+}
+
+/// How many 64 KiB pages an instance of the module has when it is made,
+/// before anything of the module runs: the least size its memory declares,
+/// and 0 for a module without a memory (a module has one memory at most:
+/// `wasm_multi_memory` is off). The number is the module's own and is read
+/// from the module, whether it was compiled here or loaded from an
+/// artifact: so an embedder that charges for memory by the page has it
+/// before an instance is made, and the same on every host.
+#[no_mangle]
+pub unsafe extern "C" fn pzwt_module_memory_pages(module: *const PzwtModule) -> u64 {
+    (*module)
+        .0
+        .resources_required()
+        .max_initial_memory_size
+        .unwrap_or(0)
 }
 
 #[no_mangle]

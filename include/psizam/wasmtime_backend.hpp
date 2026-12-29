@@ -47,6 +47,11 @@ namespace abi {
    struct PzwtFunc;
    struct PzwtInterrupter;
 
+   struct PzwtOperatorCost {
+      const char* name;
+      size_t      name_len;
+      uint8_t     cost;
+   };
    struct PzwtConfig {
       uint32_t features;
       uint32_t float_profile;
@@ -61,6 +66,8 @@ namespace abi {
       uint8_t  backtrace_details;
       uint8_t  debug_info;
       uint8_t  fuel;
+      const PzwtOperatorCost* operator_costs;
+      size_t                  operator_costs_len;
    };
    struct PzwtError {
       int32_t status;
@@ -113,6 +120,9 @@ namespace abi {
    void        pzwt_string_free(char*);
    PzwtEngine* pzwt_engine_new(const PzwtConfig*, PzwtError*);
    void        pzwt_engine_delete(PzwtEngine*);
+   using PzwtOperatorCostSink = void (*)(void*, const char* name, size_t name_len, uint8_t by_size,
+                                         uint8_t cost);
+   uint8_t     pzwt_engine_operator_costs(const PzwtEngine*, PzwtOperatorCostSink, void*);
    int32_t     pzwt_wat_to_wasm(const char*, size_t, void (*)(void*, const uint8_t*, size_t), void*,
                                 PzwtError*);
    PzwtCancel* pzwt_cancel_new();
@@ -125,6 +135,7 @@ namespace abi {
    int32_t     pzwt_module_serialize(const PzwtModule*, void (*)(void*, const uint8_t*, size_t),
                                      void*, PzwtError*);
    PzwtModule* pzwt_module_deserialize(const PzwtEngine*, const uint8_t*, size_t, PzwtError*);
+   uint64_t    pzwt_module_memory_pages(const PzwtModule*);
    void        pzwt_module_delete(PzwtModule*);
    PzwtStore*  pzwt_store_new(const PzwtEngine*, void* host, const PzwtLimits*);
    PzwtContext* pzwt_store_context(PzwtStore*);
@@ -252,6 +263,26 @@ inline std::string_view entry_point_name(entry_point which)
    return names[static_cast<uint32_t>(which)];
 }
 
+// One entry of the table of costs a counting engine counts by
+// (engine_options::fuel): the engine's name for the entry, and its cost. An
+// entry is an operator's (`I32Load`, `MemoryFill`: what one execution of it
+// counts) or a cost by size (`memory_fill_per_byte`: what each byte, element
+// or page counts besides). runtime::operator_costs lists every name.
+struct operator_cost {
+   std::string name;
+   uint8_t     cost = 0;
+
+   friend bool operator==(const operator_cost&, const operator_cost&) = default;
+};
+
+// The whole table a runtime counts by, in the engine's order.
+struct operator_cost_table {
+   std::vector<operator_cost> operators;
+   std::vector<operator_cost> by_size;
+
+   friend bool operator==(const operator_cost_table&, const operator_cost_table&) = default;
+};
+
 struct engine_options {
    uint32_t      features = feature::simd | feature::relaxed_simd | feature::bulk_memory |
                             feature::sign_extension | feature::saturating_float_to_int;
@@ -316,6 +347,17 @@ struct engine_options {
    // runtime that counts as the one that compiled it did. Off, nothing is
    // counted and nothing is other than in an engine without this option.
    bool fuel = false;
+   // With fuel: the entries of the engine's table of costs that are to be
+   // other than the engine's own. Every entry not named here keeps the
+   // engine's own cost, and with none named the runtime counts as it did
+   // before there was this option. A runtime given entries is another engine
+   // than one given none, also where each is given the cost it had: a
+   // module::serialize artifact only loads into a runtime given the same
+   // table. Entries without fuel, a name the engine does not have and a name
+   // given twice make the runtime's constructor throw.
+   // Like every other count here this is the embedder's rule, not psizam's:
+   // psizam only hands the table to the engine.
+   std::vector<operator_cost> operator_costs = {};
 };
 
 // One wasm frame of a backtrace.
@@ -598,6 +640,13 @@ class module {
          detail::raise(e);
       return out;
    }
+
+   // How many 64 KiB pages an instance of the module has when it is made,
+   // before anything of the module runs: the least size its memory
+   // declares, and 0 for a module without a memory. The module's own
+   // number: the same for a module that was compiled and for one that was
+   // loaded from its artifact, and known before an instance is made.
+   uint64_t memory_pages() const { return abi::pzwt_module_memory_pages(ptr_.get()); }
 };
 
 // ── runtime: engine plus the host functions modules may import ──────────────
@@ -641,12 +690,38 @@ class runtime {
                              options.native_stack, options.epoch_interruption, options.memory16,
                              options.pool_instances, options.pool_table_elements,
                              options.backtrace_max_frames, options.backtrace,
-                             options.backtrace_details, options.debug_info, options.fuel};
+                             options.backtrace_details, options.debug_info, options.fuel,
+                             nullptr, 0};
+      std::vector<abi::PzwtOperatorCost> costs;
+      costs.reserve(options.operator_costs.size());
+      for (const auto& entry : options.operator_costs)
+         costs.push_back({entry.name.data(), entry.name.size(), entry.cost});
+      if (!costs.empty())
+      {
+         config.operator_costs     = costs.data();
+         config.operator_costs_len = costs.size();
+      }
       abi::PzwtError  e{};
       auto*           p = abi::pzwt_engine_new(&config, &e);
       if (!p)
          detail::raise(e);
       engine_.reset(p, abi::pzwt_engine_delete);
+   }
+
+   // The whole table of costs this runtime counts by, every entry the engine
+   // has: the engine's own, with the entries of engine_options::operator_costs
+   // as they were given. Nothing in a runtime made without
+   // engine_options::fuel.
+   std::optional<operator_cost_table> operator_costs() const
+   {
+      operator_cost_table out;
+      auto sink = [](void* self, const char* name, size_t name_len, uint8_t by_size, uint8_t cost) {
+         auto& table = *static_cast<operator_cost_table*>(self);
+         (by_size ? table.by_size : table.operators).push_back({std::string(name, name_len), cost});
+      };
+      if (!abi::pzwt_engine_operator_costs(engine_.get(), sink, &out))
+         return std::nullopt;
+      return out;
    }
 
    // Makes a member function of Host importable as module.name. The wasm

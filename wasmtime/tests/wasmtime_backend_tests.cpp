@@ -1817,3 +1817,248 @@ TEST_CASE("wasmtime: a host function takes fuel for itself and sees what its cal
    i.set_fuel(three / 2);
    CHECK(trap_of([&] { i.call<uint32_t, uint32_t>("countdown", 3); }) == wt::trap_kind::out_of_fuel);
 }
+
+// ── the table of costs ──────────────────────────────────────────────────────
+
+namespace {
+
+struct cost_host {};
+
+// Three functions whose count can be told from the table by hand. One is
+// counted for each function entered, whatever the table says.
+constexpr std::string_view cost_service = R"((module
+  (memory (export "memory") 1 8)
+  (func (export "plain") (result i32)
+    nop
+    (block (drop (i32.const 7)))
+    (i32.load (i32.const 0)))
+  (func (export "fill") (param $n i32)
+    (memory.fill (i32.const 0) (i32.const 7) (local.get $n)))
+  (func (export "grow") (param $n i32) (result i32)
+    (memory.grow (local.get $n)))
+))";
+
+wt::engine_options cost_options(std::vector<wt::operator_cost> costs, bool fuel = true)
+{
+   wt::engine_options options;
+   options.fuel           = fuel;
+   options.operator_costs = std::move(costs);
+   return options;
+}
+
+struct cost_fixture {
+   wt::runtime<cost_host>  rt;
+   cost_host               h;
+   wt::instance<cost_host> inst;
+   explicit cost_fixture(std::vector<wt::operator_cost> costs = {})
+       : rt(cost_options(std::move(costs))), inst(rt, rt.compile(cost_service), h)
+   {
+   }
+   uint64_t used(auto&& call)
+   {
+      constexpr uint64_t plenty = uint64_t(1) << 40;
+      inst.set_fuel(plenty);
+      call();
+      return plenty - *inst.fuel();
+   }
+   uint64_t plain()
+   {
+      return used([&] { inst.call<uint32_t>("plain"); });
+   }
+   uint64_t fill(uint32_t n)
+   {
+      return used([&] { inst.call<void, uint32_t>("fill", n); });
+   }
+   // What a grow by `n` pages uses, and whether it was granted
+   std::pair<uint64_t, bool> grow(uint32_t n)
+   {
+      uint32_t before = 0;
+      auto     count  = used([&] { before = inst.call<uint32_t, uint32_t>("grow", n); });
+      return {count, before != ~uint32_t(0)};
+   }
+};
+
+// The operators the engine's own table counts nothing for
+const std::set<std::string> free_of_charge = {"Nop",         "Drop",   "Block", "Loop",
+                                              "Unreachable", "Return", "Else",  "End"};
+
+}  // namespace
+
+TEST_CASE("wasmtime: a runtime counts by the engine's own table unless it is given entries of one")
+{
+   CHECK(wt::engine_options{}.operator_costs.empty());
+   // A runtime that counts nothing has no table
+   CHECK(wt::runtime<cost_host>(cost_options({}, false)).operator_costs() == std::nullopt);
+
+   // The engine's own: one for each operator but eight, and one for each
+   // byte, element and page besides
+   cost_fixture own;
+   const auto   table = own.rt.operator_costs();
+   REQUIRE(table.has_value());
+   // (how many entries there are is a fact of the pinned engine: a new
+   // engine with another operator is another table, and says so here)
+   REQUIRE(table->operators.size() == size_t(628));
+   REQUIRE(table->by_size.size() == size_t(16));
+   std::set<std::string> names;
+   for (const auto& entry : table->operators)
+   {
+      INFO(entry.name);
+      CHECK(names.insert(entry.name).second);
+      CHECK(unsigned(entry.cost) == (free_of_charge.contains(entry.name) ? 0u : 1u));
+   }
+   for (const auto& name : free_of_charge)
+      CHECK(names.contains(name));
+   for (const auto& entry : table->by_size)
+   {
+      INFO(entry.name);
+      CHECK(names.insert(entry.name).second);
+      CHECK(unsigned(entry.cost) == 1u);
+   }
+   CHECK(table->operators.front().name == "Unreachable");
+   CHECK(table->by_size.front().name == "memory_copy_per_byte");
+   // What the three functions use by it: 1 for the function entered and
+   //   plain: i32.const, i32.const, i32.load (nop, block, drop: nothing)
+   //   fill:  i32.const, i32.const, local.get, memory.fill, and each byte
+   //   grow:  local.get, memory.grow, and each page granted
+   CHECK(own.plain() == 1 + 3);
+   CHECK(own.fill(0) == 1 + 4);
+   CHECK(own.fill(1000) == 1 + 4 + 1000);
+   CHECK(own.grow(2) == std::pair{uint64_t(1 + 2 + 2), true});
+   CHECK(own.grow(100) == std::pair{uint64_t(1 + 2), false});
+
+   // Entries of another table: each is counted as given, and every entry
+   // not given is what it was
+   const std::vector<wt::operator_cost> given = {
+       {"Nop", 2},         {"Block", 3},       {"Drop", 5},
+       {"I32Const", 7},    {"I32Load", 16},    {"MemoryFill", 128},
+       {"MemoryGrow", 32}, {"memory_fill_per_byte", 3}, {"memory_grow_per_page", 0},
+   };
+   cost_fixture other(given);
+   const auto   changed = other.rt.operator_costs();
+   REQUIRE(changed.has_value());
+   auto expected = *table;
+   for (const auto& entry : given)
+      for (auto* list : {&expected.operators, &expected.by_size})
+         for (auto& slot : *list)
+            if (slot.name == entry.name)
+               slot.cost = entry.cost;
+   CHECK(expected != *table);
+   CHECK(*changed == expected);
+   CHECK(other.plain() == 1 + 2 + 3 + 7 + 5 + 7 + 16);
+   CHECK(other.fill(0) == 1 + 7 + 7 + 1 + 128);
+   CHECK(other.fill(1000) == 1 + 7 + 7 + 1 + 128 + 3 * 1000);
+   // (a page costs nothing by this table, granted or not)
+   CHECK(other.grow(2) == std::pair{uint64_t(1 + 1 + 32), true});
+   CHECK(other.grow(100) == std::pair{uint64_t(1 + 1 + 32), false});
+   // The module computes the same under both
+   CHECK(own.inst.call<uint32_t>("plain") == other.inst.call<uint32_t>("plain"));
+
+   // The largest cost an entry holds
+   cost_fixture most({{"I32Load", 255}});
+   CHECK(most.plain() == 1 + 2 + 255);
+}
+
+TEST_CASE("wasmtime: a table of costs that cannot be honoured is refused")
+{
+   auto make = [](std::vector<wt::operator_cost> costs, bool fuel = true) {
+      wt::runtime<cost_host> rt(cost_options(std::move(costs), fuel));
+   };
+   CHECK_NOTHROW(make({{"I32Load", 16}}));
+   // A runtime that counts nothing cannot count by a table
+   CHECK_THROWS_AS(make({{"I32Load", 16}}, false), wt::error);
+   CHECK_THROWS_WITH(make({{"I32Load", 16}}, false), "operator costs need fuel");
+   // A name the engine does not have: nothing is guessed, and case counts
+   CHECK_THROWS_WITH(make({{"I32Lod", 16}}), "unknown operator cost: I32Lod");
+   CHECK_THROWS_WITH(make({{"i32load", 16}}), "unknown operator cost: i32load");
+   CHECK_THROWS_WITH(make({{"i32.load", 16}}), "unknown operator cost: i32.load");
+   CHECK_THROWS_WITH(make({{"", 1}}), "unknown operator cost: ");
+   CHECK_THROWS_WITH(make({{"variable", 1}}), "unknown operator cost: variable");
+   CHECK_THROWS_WITH(make({{"Nop", 1}, {"memory_fill_per_bytes", 1}}),
+                     "unknown operator cost: memory_fill_per_bytes");
+   // A name given twice, with one cost or with two
+   CHECK_THROWS_WITH(make({{"Nop", 1}, {"Drop", 1}, {"Nop", 1}}), "operator cost given twice: Nop");
+   CHECK_THROWS_WITH(make({{"memory_fill_per_byte", 1}, {"memory_fill_per_byte", 2}}),
+                     "operator cost given twice: memory_fill_per_byte");
+}
+
+TEST_CASE("wasmtime: an artifact loads only into a runtime that counts by the same table")
+{
+   const std::vector<wt::operator_cost> one     = {{"I32Load", 16}, {"memory_fill_per_byte", 3}};
+   const std::vector<wt::operator_cost> swapped = {{"memory_fill_per_byte", 3}, {"I32Load", 16}};
+   const std::vector<wt::operator_cost> two     = {{"I32Load", 17}, {"memory_fill_per_byte", 3}};
+   // Each entry given the cost the engine's own table has for it
+   const std::vector<wt::operator_cost> as_own = {{"I32Load", 1}};
+
+   wt::runtime<cost_host> own(cost_options({}));
+   wt::runtime<cost_host> first(cost_options(one));
+   wt::runtime<cost_host> same(cost_options(swapped));
+   wt::runtime<cost_host> second(cost_options(two));
+   wt::runtime<cost_host> restated(cost_options(as_own));
+
+   const auto of_own      = own.compile(cost_service).serialize();
+   const auto of_first    = first.compile(cost_service).serialize();
+   const auto of_second   = second.compile(cost_service).serialize();
+   const auto of_restated = restated.compile(cost_service).serialize();
+
+   // The same table, in whatever order its entries were given
+   CHECK(first.operator_costs() == same.operator_costs());
+   CHECK(same.compile(cost_service).serialize() == of_first);
+   CHECK_NOTHROW(same.load(of_first));
+   {
+      cost_host               h;
+      wt::instance<cost_host> loaded(same, same.load(of_first), h);
+      loaded.set_fuel(1000);
+      loaded.call<uint32_t>("plain");
+      CHECK(loaded.fuel() == uint64_t(1000 - (1 + 2 + 16)));
+   }
+   // Another table, the engine's own, and no table at all
+   CHECK_THROWS_AS(second.load(of_first), wt::error);
+   CHECK_THROWS_AS(first.load(of_second), wt::error);
+   CHECK_THROWS_AS(own.load(of_first), wt::error);
+   CHECK_THROWS_AS(first.load(of_own), wt::error);
+   // A runtime given entries is not the runtime given none, also where it
+   // counts the same: the two keep their artifacts apart
+   CHECK(restated.operator_costs() == own.operator_costs());
+   CHECK_THROWS_AS(own.load(of_restated), wt::error);
+   CHECK_THROWS_AS(restated.load(of_own), wt::error);
+   CHECK_NOTHROW(restated.load(of_restated));
+   // A runtime given none is the runtime it always was
+   wt::engine_options before;
+   before.fuel = true;
+   CHECK(wt::runtime<cost_host>(before).compile(cost_service).serialize() == of_own);
+}
+
+// WHAT A MODULE'S MEMORY IS MADE WITH IS READ FROM THE MODULE. An embedder
+// that charges for each 64 KiB page of an instance before the instance is
+// made needs the number from the module: the least size its memory
+// declares, whatever the greatest and whether or not the memory is
+// exported, the same of the module loaded from its artifact, and what the
+// instance then has.
+TEST_CASE("wasmtime: a module says how many pages its memory is made with")
+{
+   struct no_host {};
+   const std::pair<std::string_view, uint64_t> memories[] = {
+       {"", 0},
+       {"(memory 1)", 1},
+       {R"((memory (export "memory") 1))", 1},
+       {R"((memory (export "memory") 3 17))", 3},
+       {"(memory 17 17)", 17},
+       {"(memory 0 4)", 0},
+   };
+   wt::runtime<no_host> rt;
+   for (const auto& [memory, pages] : memories)
+   {
+      INFO("memory: " << memory);
+      const std::string text = "(module " + std::string(memory) + R"( (func (export "f"))))";
+      const auto compiled = rt.compile(text);
+      const auto loaded   = rt.load(compiled.serialize());
+      for (const auto* module : {&compiled, &loaded})
+      {
+         INFO((module == &loaded ? "loaded from its artifact" : "compiled"));
+         CHECK(module->memory_pages() == pages);
+         no_host               h;
+         wt::instance<no_host> inst(rt, *module, h);
+         CHECK(inst.memory().size() == pages * 65536);
+      }
+   }
+}
