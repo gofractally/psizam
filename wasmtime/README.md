@@ -36,6 +36,22 @@ and an instance stops when what it was given is used up.
   `nop`, `drop`, `block` and `loop`; a bulk memory instruction also one for
   each byte. The count is of the module's instructions alone: the same on
   every machine and in every build of this engine with the same wasmtime.
+  That is the engine's own table of costs; an embedder can give another.
+- **The table of costs.** `engine_options::operator_costs` names the entries
+  of the engine's table that are to be other than its own, each by the
+  engine's name for it. An operator's entry (`I32Load`, `MemoryFill`) is what
+  one execution of the operator counts. A cost by size
+  (`memory_fill_per_byte`, `memory_grow_per_page`) is what each byte, element
+  or page counts besides. An entry is one byte: 0 to 255. One is counted for
+  each function entered, whatever the table says. An entry that is not named
+  keeps the engine's cost, and with none named the runtime is the one it was
+  before there was this option. `runtime::operator_costs()` gives the whole
+  table a runtime counts by, every entry the engine has (628 operators and
+  16 costs by size in the pinned engine), so an embedder whose table is a
+  rule between machines can hold it to its own list entry by entry. Entries
+  without `fuel`, a name the engine does not have and a name given twice make
+  the runtime's constructor throw. The table is the embedder's: psizam hands
+  it to the engine and has none of its own.
 - **Giving and reading.** `instance::set_fuel(n)` says what the instance may
   use from here on; `instance::fuel()` is what it has left. An instance begins
   with all there is. Like the stack budget, fuel is the instance's and is not
@@ -55,8 +71,10 @@ and an instance stops when what it was given is used up.
   back to wasm that stops only where it next looks, so one that must stop the
   call throws.
 - **Artifacts.** The code of a counting engine is other code. A
-  `module::serialize` artifact loads only into a runtime with the same `fuel`:
-  make it part of any cache key.
+  `module::serialize` artifact loads only into a runtime with the same `fuel`
+  and the same table of costs: make both part of any cache key. A runtime
+  given entries of a table and a runtime given none keep their artifacts
+  apart, also where each entry was given the cost the engine has for it.
 - **Off** (the default) nothing is counted: `fuel()` has no value, `set_fuel`
   does nothing, `charge_fuel` takes nothing and answers true, and the compiled
   code and its artifacts are those of an engine without this option.
