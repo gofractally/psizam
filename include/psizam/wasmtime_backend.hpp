@@ -135,6 +135,7 @@ namespace abi {
    int32_t     pzwt_module_serialize(const PzwtModule*, void (*)(void*, const uint8_t*, size_t),
                                      void*, PzwtError*);
    PzwtModule* pzwt_module_deserialize(const PzwtEngine*, const uint8_t*, size_t, PzwtError*);
+   uint64_t    pzwt_module_memory_pages(const PzwtModule*);
    void        pzwt_module_delete(PzwtModule*);
    PzwtStore*  pzwt_store_new(const PzwtEngine*, void* host, const PzwtLimits*);
    PzwtContext* pzwt_store_context(PzwtStore*);
@@ -639,6 +640,13 @@ class module {
          detail::raise(e);
       return out;
    }
+
+   // How many 64 KiB pages an instance of the module has when it is made,
+   // before anything of the module runs: the least size its memory
+   // declares, and 0 for a module without a memory. The module's own
+   // number: the same for a module that was compiled and for one that was
+   // loaded from its artifact, and known before an instance is made.
+   uint64_t memory_pages() const { return abi::pzwt_module_memory_pages(ptr_.get()); }
 };
 
 // ── runtime: engine plus the host functions modules may import ──────────────

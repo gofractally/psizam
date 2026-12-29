@@ -2027,3 +2027,38 @@ TEST_CASE("wasmtime: an artifact loads only into a runtime that counts by the sa
    before.fuel = true;
    CHECK(wt::runtime<cost_host>(before).compile(cost_service).serialize() == of_own);
 }
+
+// WHAT A MODULE'S MEMORY IS MADE WITH IS READ FROM THE MODULE. An embedder
+// that charges for each 64 KiB page of an instance before the instance is
+// made needs the number from the module: the least size its memory
+// declares, whatever the greatest and whether or not the memory is
+// exported, the same of the module loaded from its artifact, and what the
+// instance then has.
+TEST_CASE("wasmtime: a module says how many pages its memory is made with")
+{
+   struct no_host {};
+   const std::pair<std::string_view, uint64_t> memories[] = {
+       {"", 0},
+       {"(memory 1)", 1},
+       {R"((memory (export "memory") 1))", 1},
+       {R"((memory (export "memory") 3 17))", 3},
+       {"(memory 17 17)", 17},
+       {"(memory 0 4)", 0},
+   };
+   wt::runtime<no_host> rt;
+   for (const auto& [memory, pages] : memories)
+   {
+      INFO("memory: " << memory);
+      const std::string text = "(module " + std::string(memory) + R"( (func (export "f"))))";
+      const auto compiled = rt.compile(text);
+      const auto loaded   = rt.load(compiled.serialize());
+      for (const auto* module : {&compiled, &loaded})
+      {
+         INFO((module == &loaded ? "loaded from its artifact" : "compiled"));
+         CHECK(module->memory_pages() == pages);
+         no_host               h;
+         wt::instance<no_host> inst(rt, *module, h);
+         CHECK(inst.memory().size() == pages * 65536);
+      }
+   }
+}

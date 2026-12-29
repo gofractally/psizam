@@ -79,6 +79,17 @@ and an instance stops when what it was given is used up.
   does nothing, `charge_fuel` takes nothing and answers true, and the compiled
   code and its artifacts are those of an engine without this option.
 
+## The pages a memory is made with
+
+`module::memory_pages()` is how many 64 KiB pages an instance of the module
+has when it is made, before anything of the module runs: the least size its
+memory declares, whatever the greatest and whether or not the memory is
+exported, and 0 for a module without a memory. It is read from the module, so
+it is the same for a module that was compiled and for one that was loaded
+from its artifact (`runtime::load`), and an embedder that charges for memory
+by the page has it before an instance is made. The tests hold it to what the
+instance then has.
+
 ## Debugging aids
 
 Three `engine_options` fields help with debugging guest code. All are off by

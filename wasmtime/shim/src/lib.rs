@@ -839,6 +839,22 @@ pub unsafe extern "C" fn pzwt_module_deserialize(
     }
 }
 
+/// How many 64 KiB pages an instance of the module has when it is made,
+/// before anything of the module runs: the least size its memory declares,
+/// and 0 for a module without a memory (a module has one memory at most:
+/// `wasm_multi_memory` is off). The number is the module's own and is read
+/// from the module, whether it was compiled here or loaded from an
+/// artifact: so an embedder that charges for memory by the page has it
+/// before an instance is made, and the same on every host.
+#[no_mangle]
+pub unsafe extern "C" fn pzwt_module_memory_pages(module: *const PzwtModule) -> u64 {
+    (*module)
+        .0
+        .resources_required()
+        .max_initial_memory_size
+        .unwrap_or(0)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pzwt_module_delete(module: *mut PzwtModule) {
     if !module.is_null() {
